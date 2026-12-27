@@ -114,7 +114,8 @@ select { height: 34px; padding: 0 10px; border: 0; border-radius: 10px; backgrou
 
 /* macOS: San Francisco, floating capsules around the window controls, and Liquid Glass */
 .mac { --bar: 52px; --edge: 24px; --round: 16px; font: 14px/1.42 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; }
-.mac header { gap: 12px; padding-left: 92px; background: linear-gradient(#0d0819b3, transparent); }
+.mac header { gap: 12px; padding-left: 92px; background: none; }
+.mac header::before { content: ""; position: absolute; z-index: -1; inset: 0 0 -14px; pointer-events: none; background: #0d081999; -webkit-backdrop-filter: blur(10px); -webkit-mask-image: linear-gradient(#000 45%, transparent); }
 .mac #home img { width: 34px; height: 34px; }
 .mac h1 { letter-spacing: -.026em; font-weight: 700; }
 .mac .glass, .mac .job, .mac .episodes {
