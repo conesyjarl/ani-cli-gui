@@ -285,6 +285,8 @@ async function poll() {
       options.length > 0 && h("div", { class: "menu" }, options.map((o) =>
         h("button", { class: "soft", onclick: async () => { await api.reply(job.id, o); poll(); } }, LABELS[o] || o))));
   }));
+  // Room below the lists, so the dock never hides their end.
+  document.body.style.setProperty("--dock", $("#dock").offsetHeight + "px");
 }
 
 // Start
