@@ -2,7 +2,7 @@
 [Setup]
 AppId={{6B0E1C52-0C0B-4A3E-9B53-5E1D6F0A7C21}
 AppName=ani-cli
-AppVersion=2.0
+AppVersion=3.0
 DefaultDirName={autopf}\ani-cli
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

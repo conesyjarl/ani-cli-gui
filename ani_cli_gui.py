@@ -10,18 +10,22 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import zipfile
 from pathlib import Path
 
 import webview
+
+import soia
 
 WINDOWS = sys.platform == "win32"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
 HERE = Path(__file__).resolve().parent
 DATA = Path.home() / ".local/share/ani-cli-gui"
 DEFAULTS = {"quality": "best", "dub": False, "folder": str(Path.home() / "Downloads")}
-MAL_CHARTS = {"popular": "bypopularity", "airing": "airing", "top": ""}
+MAL_CHARTS = {"popular": "bypopularity", "airing": "airing"}
 MAL_ROW = re.compile(r'id="#area(\d+)"[^>]*class="hoverinfo_trigger">([^<]+)</a></h3>')
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -42,6 +46,8 @@ else:
         "/Applications/VLC.app/Contents/MacOS",
     ]
 
+PLAYERS = {"soia-mpv": "Soia", "mpv.exe": "mpv", "vlc.exe": "VLC", "iina-cli": "IINA", "mpv": "mpv", "vlc": "VLC"}
+
 SHIMS = {
     # Stands in for fzf: sends the menu to us on stderr and reads the choice from fd 3.
     # shortcut: ani-cli prefers rofi/dmenu over fzf without a terminal, add shims if someone has those installed
@@ -59,11 +65,31 @@ list=$(cat)
 printf '@@LIST\n%s\n@@END\n' "$list" >&2
 printf '%s\n' "$list" | /usr/bin/nl "$@"
 """,
+    # Stands in for mpv: leaves its options in a file, waits for an address Soia can open, and runs Soia.
+    # It only sends single short lines on fd 4, because ani-cli may be sending a menu at the same time.
+    "soia-mpv": r"""#!/bin/sh
+file="$ANI_GUI_SHIMS/play-$$"
+printf '%s\n' "$@" >"$file.args"
+printf '@@PLAY %s\n' "$$" >&4
+while [ ! -e "$file" ]; do
+    [ -d "$ANI_GUI_SHIMS" ] || exit 1
+    sleep 0.1
+done
+address=$(cat "$file")
+rm -f "$file" "$file.args"
+export MSYS2_ARG_CONV_EXCL='*' # or Git Bash rewrites the address as a list of paths
+"$ANI_GUI_SOIA" "$address" 3<&- 4>&- &
+player=$!
+# A second Soia hangs while the first is closing, and on Windows a gentler signal takes seconds.
+trap 'kill -9 "$player"; wait "$player"; exit' TERM
+wait "$player"
+printf '@@CLOSED\n' >&4
+""",
 }
 
 # The query travels in the environment because Git Bash would expand wildcards in an argument.
 LAUNCH = (
-    'exec 3<&0 </dev/null; echo "@@PID $$"; PATH="$ANI_GUI_SHIMS:$PATH"; '
+    'exec 3<&0 4>&1 </dev/null; echo "@@PID $$"; PATH="$ANI_GUI_SHIMS:$PATH"; '
     'exec sh "$ANI_GUI_SCRIPT" "$@" "$ANI_GUI_QUERY"'
 )
 
@@ -89,6 +115,8 @@ def tool_path():
 def find_player():
     if os.environ.get("ANI_CLI_PLAYER"):
         return os.environ["ANI_CLI_PLAYER"]
+    if soia.find(DATA / "soia"):
+        return "soia-mpv"
     names = ("mpv.exe", "vlc.exe") if WINDOWS else ("iina-cli", "mpv", "vlc")
     return next((n for n in names if shutil.which(n, path=tool_path())), None)
 
@@ -119,7 +147,7 @@ def read_history(path):
 
 
 class Session:
-    """One ani-cli run. Iterating gives (kind, data): list, menu, output and finally exit."""
+    """One ani-cli run. Iterating gives (kind, data): list, menu, play, closed, output and finally exit."""
 
     def __init__(self, workdir, args, query="", **env):
         self.bash, self.pid, self.events = find_bash(), None, queue.Queue()
@@ -163,9 +191,13 @@ class Session:
                 block = ("list", None, [])
             elif line.startswith("@@MENU "):
                 block = ("menu", line[7:], [])
+            elif line.startswith("@@PLAY "):
+                self.events.put(("play", line[7:]))
+            elif line == "@@CLOSED":
+                self.events.put(("closed", None))
             elif line == "@@END" and block:
-                kind, prompt, lines = block
-                self.events.put((kind, (prompt, lines) if kind == "menu" else lines))
+                kind, about, lines = block
+                self.events.put((kind, lines if kind == "list" else (about, lines)))
                 block = None
             elif line.strip():
                 if block:
@@ -196,11 +228,20 @@ class Session:
         except OSError:
             pass
 
+    def signal(self, target, name="TERM"):
+        subprocess.run([self.bash, "-c", 'kill -s "$1" -- "$0"', target, name], capture_output=True, creationflags=NO_WINDOW)
+
     def kill(self):
         """End ani-cli and everything it started."""
         if self.pid and self.proc.poll() is None:
-            subprocess.run([self.bash, "-c", 'kill -- -"$0"', self.pid], creationflags=NO_WINDOW)
+            self.signal(f"-{self.pid}", "KILL")  # with TERM, Windows leaves Soia open for seconds
         self.close()
+
+
+class Cancel(threading.Event):
+    """Stands where a job keeps its Session, for a job that is not one."""
+
+    kill = close = threading.Event.set
 
 
 class Api:
@@ -211,6 +252,7 @@ class Api:
         self._window = None
         self._jobs = {}
         self._ids = itertools.count(1)
+        self._relay = soia.Relay()
         self._tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
         for name, body in SHIMS.items():
             shim = Path(self._tmp.name, name)
@@ -223,8 +265,14 @@ class Api:
 
     # Browsing
 
-    def missing(self):
-        return {"windows": WINDOWS, "git": not find_bash(), "player": not find_player()}
+    def tools(self):
+        path, player = soia.find(DATA / "soia"), find_player()
+        return {
+            "git": bool(find_bash()),
+            "soia": bool(path),
+            "updatable": bool(path) and Path(path).is_relative_to(DATA),
+            "player": PLAYERS.get(player, player),
+        }
 
     def chart(self, name, offset):
         page = fetch(f"https://myanimelist.net/topanime.php?type={MAL_CHARTS[name]}&limit={int(offset)}")
@@ -309,17 +357,46 @@ class Api:
     def update(self):
         self._start("update", "ani-cli", "Checking for a new version…", None, ["-U"])
 
-    def _start(self, kind, title, text, saved, args, query=""):
+    def get_soia(self):
+        if any(j["kind"] == "soia" and j["state"] == "busy" for j in self._jobs.values()):
+            return
+        cancel = Cancel()
+        job = self._add("soia", "Soia", "", cancel)
+
+        def run():
+            try:
+                soia.download(DATA / "soia", lambda text: job.update(text=text), cancel.is_set)
+                job.update(text="Ready. Videos now open in Soia", state="done")
+            except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as e:
+                job.update(text=str(e), state="failed")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _add(self, kind, title, about, session):
+        job = {"id": next(self._ids), "kind": kind, "title": title, "about": about, "text": "Starting…", "menu": [], "state": "busy"}
+        self._jobs[job["id"]] = job | {"_session": session, "_player": None}
+        return self._jobs[job["id"]]
+
+    def _start(self, kind, title, about, saved, args, query=""):
         env = {"ANI_CLI_DOWNLOAD_DIR": Path(self.settings()["folder"]).as_posix()}
+        if find_player() == "soia-mpv":
+            env |= {"ANI_CLI_PLAYER": "soia-mpv", "ANI_GUI_SOIA": Path(soia.find(DATA / "soia")).as_posix()}
         session = Session(self._tmp.name, args, query, **env)
-        job = {"id": next(self._ids), "kind": kind, "title": title, "about": text, "text": "Starting…", "menu": [], "state": "busy"}
-        self._jobs[job["id"]] = job | {"_session": session}
-        threading.Thread(target=self._follow, args=(self._jobs[job["id"]], session, saved), daemon=True).start()
+        job = self._add(kind, title, about, session)
+        threading.Thread(target=self._follow, args=(job, session, saved), daemon=True).start()
 
     def _follow(self, job, session, saved):
         for kind, data in session:
             if kind == "output":
                 job["text"] = data
+            elif kind == "play":
+                job["_player"] = data
+                file = Path(self._tmp.name, f"play-{data}")
+                args = file.with_suffix(".args").read_text(encoding="utf-8").splitlines()
+                file.with_suffix(".new").write_text(soia.address(self._relay, args), encoding="utf-8")
+                file.with_suffix(".new").rename(file)  # complete from the moment the shim sees it
+            elif kind == "closed":
+                job["_player"] = None
             elif kind == "menu":
                 prompt, options = data
                 if m := re.match(r"Playing episode (\S+) of", prompt):
@@ -331,13 +408,18 @@ class Api:
                 job |= {"menu": [], "state": "failed" if failed else "done"}
 
     def jobs(self):
-        self._window.confirm_close = any(j["kind"] == "download" and j["state"] == "busy" for j in self._jobs.values())
+        self._window.confirm_close = any(
+            j["_player"] or j["kind"] in ("download", "soia") and j["state"] == "busy" for j in self._jobs.values()
+        )
         return [{k: v for k, v in job.items() if k[0] != "_"} for job in list(self._jobs.values())]
 
     def reply(self, job_id, choice):
         job = self._jobs[job_id]
         if choice in job["menu"]:
-            job |= {"menu": [], "text": "Close the player to go on", "state": "busy"}
+            if job["_player"] and choice != "change_quality":  # that one only opens the list of qualities
+                job["_session"].signal(job["_player"])  # ani-cli waits for the player to close
+                job["_player"] = None
+            job |= {"menu": [], "text": "Loading…" if find_player() == "soia-mpv" else "Close the player to go on", "state": "busy"}
             job["_session"].reply(choice)
 
     def stop(self, job_id):
@@ -346,7 +428,7 @@ class Api:
 
     def _quit(self):
         for job in self._jobs.values():
-            if job["state"] == "menu":
+            if job["state"] == "menu" and not job["_player"]:  # Soia cannot go on without our relay
                 job["_session"].close()
             else:
                 job["_session"].kill()
@@ -377,25 +459,44 @@ def page():
     logo = "data:image/svg+xml;base64," + base64.b64encode(read("logo.svg").encode()).decode()
     return (
         read("index.html")
+        .replace("<html", "<html" if WINDOWS else '<html class="mac"')
         .replace('<link rel="stylesheet" href="style.css">', f"<style>{read('style.css')}</style>")
         .replace('src="logo.svg"', f'src="{logo}"')
         .replace('<script src="app.js"></script>', f"<script>{read('app.js')}</script>")
     )
 
 
+def mac_window(window):
+    """Let the page fill the whole window, and let it use the system's own Liquid Glass."""
+    import AppKit
+    from webview.platforms.cocoa import BrowserView
+
+    native = window.native
+    native.setTitlebarAppearsTransparent_(True)
+    native.setTitleVisibility_(AppKit.NSWindowTitleHidden)
+    native.setStyleMask_(native.styleMask() | AppKit.NSWindowStyleMaskFullSizeContentView)
+    view = BrowserView.instances[window.uid].webview
+    # Private, and what makes WebKit accept -apple-visual-effect; style.css has a fallback.
+    if view.respondsToSelector_("_setUseSystemAppearance:"):
+        view._setUseSystemAppearance_(True)
+
+
 def create_window(api):
+    webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True  # the bar moves the window, its buttons do not
     api._window = webview.create_window(
         "ani-cli",
         html=page(),
         js_api=api,
-        width=1240,
+        width=1200,
         height=800,
         min_size=(860, 560),
         background_color="#0d0819",
         text_select=False,
-        localization={"global.quitConfirmation": "A download is still running. Stop it and quit?"},
+        localization={"global.quitConfirmation": "An episode is still playing or downloading. Stop it and quit?"},
     )
     api._window.events.closed += api._quit
+    if not WINDOWS:
+        api._window.events.before_show += lambda: mac_window(api._window)
     return api._window
 
 

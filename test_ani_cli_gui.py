@@ -1,16 +1,24 @@
-"""Drives the real window and the bundled ani-cli, with canned web pages, a fake player and a fake yt-dlp."""
+"""Drives the real window and the bundled ani-cli, with canned web pages and fake players and downloads."""
 
+import hashlib
+import io
 import os
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import webview
 
 import ani_cli_gui as gui
+import soia
 
 # ani-cli prefers curl_firefox135 over curl, so a stub with that name takes over its requests.
 SHOW = 'external_ids:{anilist:["%s"],mal:["%s"]},title:{english:"%s"},format:"TV"}'
@@ -27,6 +35,7 @@ esac
 printf ' 200'
 """,
     "fakeplayer": '#!/bin/sh\necho "$*" >>"$TEST_DIR/played"\n',
+    "fakesoia": '#!/bin/sh\necho "$1" >>"$TEST_DIR/soia"\nsleep 60 &\ntrap "kill $!" TERM\nwait\n',
     "ffmpeg": "#!/bin/sh\nexit 1\n",
     "yt-dlp": """#!/bin/sh
 [ -e "$TEST_DIR/broken" ] && exit 1
@@ -105,6 +114,108 @@ def check_api(api, tmp):
     assert not (tmp / "late").exists(), "a child outlived Stop"
 
 
+def serve(answer):
+    """A local web server; answer(path, headers) gives (status, body)."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, body = answer(self.path, self.headers)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def check_relay():
+    files = {
+        "/a/master.m3u8": b'#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="sound.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1\n../b/video.html\n',
+        "/b/video.html": b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="/key"\n#EXTINF:4,\nseg1.jpg?x=1\n',
+        "/b/seg1.jpg?x=1": b"segment",
+    }
+    allowed = lambda headers: headers["Referer"] == "https://ref.example/" and headers["Origin"] == "https://ref.example"
+    site = serve(lambda path, headers: (200, files[path]) if allowed(headers) and path in files else (403, b""))
+    get = lambda url: urllib.request.urlopen(url, timeout=10).read().decode()
+    relay = soia.Relay()
+    address = soia.address(
+        relay,
+        ["--referrer=https://ref.example/", "--http-header-fields=Origin: https://ref.example", "--sub-file=https://x/s.vtt"]
+        + ["--force-media-title=Schön; 100% Episode 1", f"{site}/a/master.m3u8"],
+    )
+    assert address.startswith("edl://!global_tags,title=%22%Schön; 100% Episode 1;"), address
+    assert "flags=default" in address
+    master = get("http://" + address.split("http://")[1].split(";")[0]).splitlines()
+    assert master[1].startswith('#EXT-X-MEDIA:TYPE=AUDIO,URI="http://127.0.0.1:') and master[1].endswith('.m3u8"'), master
+    video = get(master[3]).splitlines()
+    assert video[1].endswith('.key"') and video[3].endswith(".ts"), video
+    assert get(video[3]) == "segment"
+    try:
+        get(video[3].replace("/", "/x", 3).replace("http:/x/x", "http://"))
+        raise AssertionError("the relay answered without its key")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+
+def check_download(tmp):
+    program = "soia.exe" if gui.WINDOWS else "Soia.app/Contents/MacOS/soia"
+    packed = io.BytesIO()
+    if gui.WINDOWS:
+        with zipfile.ZipFile(packed, "w") as z:
+            z.writestr(program, "new")
+    else:
+        with tarfile.open(fileobj=packed, mode="w:gz") as t:
+            entry = tarfile.TarInfo(program)
+            entry.size, entry.mode = 3, 0o755
+            t.addfile(entry, io.BytesIO(b"new"))
+    data = packed.getvalue()
+    asset = {
+        "name": "soia.zip" if gui.WINDOWS else "soia.tar.gz",
+        "browser_download_url": serve(lambda *_: (200, data)) + "/soia",
+        "size": len(data),
+        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+    }
+    folder = tmp / "programs/soia"
+    old, soia.newest = soia.newest, lambda: asset
+    soia.download(folder, lambda _: None, lambda: False)
+    assert Path(soia.find(folder)).read_text() == "new"
+    asset["digest"] = "sha256:0"
+    try:
+        soia.download(folder, lambda _: None, lambda: False)
+        raise AssertionError("took a damaged download")
+    except RuntimeError as e:
+        assert "damaged" in str(e)
+    assert Path(soia.find(folder)).read_text() == "new", "a failed update removed the old one"
+    assert not folder.with_name("soia.new").exists()
+    soia.newest = old
+
+
+def check_soia(api, tmp):
+    """Soia gets one address per episode, and "next" replaces it without anyone closing a window."""
+    del os.environ["ANI_CLI_PLAYER"]
+    find, soia.find = soia.find, lambda _: str(tmp / "fakesoia")
+    opened = lambda: (tmp / "soia").read_text(encoding="utf-8").splitlines() if (tmp / "soia").exists() else []
+    show = api.show(["whatever"], 0, 22)
+    api.play(show, "1", "1", False)
+    wait(lambda: len(opened()) == 1, "Soia to open")
+    job = wait(lambda: next((j for j in api.jobs() if j["state"] == "menu"), None), "menu while Soia plays")
+    assert api._window.confirm_close
+    api.reply(job["id"], "next")
+    wait(lambda: len(opened()) == 2, "the next episode")
+    assert "title=%25%Zweite: Schöne Episode 2;" in opened()[1], opened()
+    wait(lambda: api._jobs[job["id"]]["state"] == "menu", "menu for episode 2")
+    api._jobs[job["id"]]["_session"].signal(api._jobs[job["id"]]["_player"])  # as if Soia were closed
+    api.stop(job["id"])
+    assert not api.jobs() and not api._window.confirm_close
+    soia.find = find
+    os.environ["ANI_CLI_PLAYER"] = "fakeplayer"
+
+
 def check_window(window, tmp):
     js = window.evaluate_js
     text = lambda selector: js(f"document.querySelector('{selector}')?.innerText || ''")
@@ -138,7 +249,10 @@ def main():
     def run():
         try:
             assert api.chart("popular", 0)[0] == {"mal": 22, "title": "Zweite & <Schöne>"}
+            check_relay()
+            check_download(tmp)
             check_api(api, tmp)
+            check_soia(api, tmp)
             check_window(window, tmp)
             result.append("ok")
         except BaseException:

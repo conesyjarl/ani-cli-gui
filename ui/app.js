@@ -8,7 +8,7 @@ let current = () => open_("popular");
 let back = current;
 const meta = new Map(); // AniList details by "a<AniList id>" and "m<MAL id>"
 const charts = {};
-const titles = { popular: "Most popular on MyAnimeList", airing: "Top airing on MyAnimeList", top: "Top rated on MyAnimeList" };
+const titles = { popular: "Popular on MyAnimeList", airing: "Airing now" };
 
 // Text from the web only ever becomes text nodes and attributes here, never HTML.
 function h(tag, props, ...children) {
@@ -82,24 +82,20 @@ function failed(error) {
   return note("That didn't work", message(error), h("button", { class: "primary", onclick: () => current() }, "Try again"));
 }
 
-function card(item, extra, index) {
+function card(item, extra) {
   const m = find(item);
-  const facts = extra || [m?.seasonYear, m?.format?.replace("_", " ")].filter(Boolean).join(" · ");
-  return h("button", { class: "card", style: `animation-delay:${Math.min(index % 50, 16) * 25}ms`, onclick: () => show(item) },
-    h("span", { class: "art" },
-      picture(m?.coverImage.extraLarge),
-      item.rank && h("span", { class: "badge" }, "#" + item.rank),
-      m?.averageScore && h("span", { class: "badge score" }, "★ " + (m.averageScore / 10).toFixed(1))),
+  return h("button", { class: "card", onclick: () => show(item) },
+    picture(m?.coverImage.extraLarge) || h("span", { class: "blank" }),
     h("b", {}, nameOf(item)),
-    h("small", {}, facts));
+    extra && h("small", {}, extra));
 }
 
 function hero(item) {
   const m = find(item);
   if (!m?.bannerImage) return null;
   return h("section", { class: "hero", style: background(m.bannerImage) },
-    h("div", {}, h("h1", {}, nameOf(item)), h("p", {}, plain(m.description)),
-      h("button", { class: "primary", onclick: () => show(item) }, icon(PLAY), "Watch")));
+    h("h1", {}, nameOf(item)),
+    h("button", { class: "primary", onclick: () => show(item) }, icon(PLAY), "Watch"));
 }
 
 async function open_(name) {
@@ -112,25 +108,25 @@ async function open_(name) {
       if (mine !== view) return;
       if (!items.length) return main.replaceChildren(note("Nothing here yet", "Shows you watch or download appear here."));
       return main.replaceChildren(h("h1", {}, "Continue watching"),
-        h("div", { class: "grid" }, items.map((i, n) => card(i, `Last: episode ${i.episode}`, n))));
+        h("div", { class: "grid" }, items.map((i) => card(i, `Episode ${i.episode}`))));
     }
     const chart = (charts[name] ||= []);
     if (!chart.length) await extend(name);
     if (mine !== view) return;
-    const grid = h("div", { class: "grid" }, chart.map((i, n) => card(i, null, n)));
+    const grid = h("div", { class: "grid" }, chart.map((i) => card(i)));
     const more = h("button", { class: "soft more", onclick: async () => {
       more.disabled = true;
       try {
         const from = chart.length;
         await extend(name);
-        grid.append(...chart.slice(from).map((i, n) => card(i, null, n)));
+        grid.append(...chart.slice(from).map((i) => card(i)));
         more.textContent = "Show more";
       } catch (error) {
         more.textContent = `${message(error)}. Try again`;
       }
       more.disabled = false;
     } }, "Show more");
-    main.replaceChildren(...[needs, hero(chart[0]), h("h1", {}, titles[name]), grid, more].filter(Boolean));
+    main.replaceChildren(...[hero(chart[0]), needs, h("h1", {}, titles[name]), grid, more].filter(Boolean));
   } catch (error) {
     if (mine === view) main.replaceChildren(failed(error));
   }
@@ -140,7 +136,7 @@ async function extend(name) {
   const from = charts[name].length;
   const rows = await api.chart(name, from);
   await tryDetails(rows);
-  if (charts[name].length === from) charts[name].push(...rows.map((r, n) => ({ ...r, rank: from + n + 1 })));
+  if (charts[name].length === from) charts[name].push(...rows);
 }
 
 async function search(query) {
@@ -151,7 +147,7 @@ async function search(query) {
     await tryDetails(items);
     if (mine !== view) return;
     main.replaceChildren(h("h1", {}, `Results for “${query}”`),
-      h("div", { class: "grid" }, items.map((i, n) => card(i, null, n))));
+      h("div", { class: "grid" }, items.map((i) => card(i))));
   } catch (error) {
     if (mine !== view) return;
     main.replaceChildren(/No results/.test(message(error))
@@ -180,15 +176,14 @@ async function show(item) {
   const m = find(item);
   const watch = h("button", { class: "primary", disabled: true }, icon(PLAY), "Watch");
   const list = h("div", { class: "episodes" }, loading("Looking for episodes…"));
-  const facts = [m?.averageScore && "★ " + (m.averageScore / 10).toFixed(1), m?.seasonYear, m?.format?.replace("_", " "), ...(m?.genres || [])];
+  const facts = [m?.seasonYear, m?.format?.replace("_", " "), m?.averageScore && "★ " + (m.averageScore / 10).toFixed(1)];
   main.replaceChildren(
     h("div", { class: "backdrop", style: background(m?.bannerImage || m?.coverImage.extraLarge) }),
     h("div", { class: "show" },
       h("div", { class: "about" },
         h("button", { class: "soft", onclick: () => back() }, "‹ Back"),
-        m && h("img", { class: "cover", src: m.coverImage.extraLarge, alt: "" }),
         h("h1", {}, nameOf(item)),
-        h("ul", { class: "chips" }, facts.filter(Boolean).map((f) => h("li", {}, String(f)))),
+        h("small", {}, facts.filter(Boolean).join(" · ")),
         watch, h("p", {}, plain(m?.description))),
       list));
   main.focus();
@@ -216,9 +211,9 @@ async function show(item) {
     const name = e.title?.en || e.title?.["x-jat"] || `Episode ${ep}`;
     return h("div", { class: ep === seen ? "episode last" : "episode", "data-text": `${ep} ${name}`.toLowerCase() },
       h("button", { class: "open", onclick: () => start(found, ep, ep, false) },
-        h("span", { class: "thumb" }, ep, picture(e.image), icon(PLAY)),
+        h("span", { class: "thumb" }, ep, picture(e.image)),
         h("span", {}, h("b", {}, name),
-          h("small", {}, [`Episode ${ep}`, e.airDate, ep === seen && "last watched"].filter(Boolean).join(" · ")))),
+          h("small", {}, ep === seen ? `Episode ${ep} · last watched` : `Episode ${ep}`))),
       h("button", { class: "save", "aria-label": `Download episode ${ep}`, title: "Download", onclick: () => start(found, ep, ep, true) }, icon(SAVE)));
   });
   const choice = (label, value) => {
@@ -236,7 +231,7 @@ async function show(item) {
     h("button", { class: "soft", onclick: range(false) }, "Play"), h("button", { class: "soft", onclick: range(true) }, "Download"));
   list.replaceChildren(
     h("div", { class: "tools" },
-      h("input", { type: "search", placeholder: `Find in ${eps.length} episode${eps.length > 1 ? "s" : ""}`, "aria-label": "Find an episode", oninput: (e) => {
+      h("input", { type: "search", placeholder: `${eps.length} episode${eps.length > 1 ? "s" : ""}`, "aria-label": "Find an episode", oninput: (e) => {
         const words = e.target.value.trim().toLowerCase();
         for (const row of rows) row.hidden = !row.dataset.text.includes(words);
       } }),
@@ -250,40 +245,53 @@ async function show(item) {
 
 // Playing and downloads
 
-const LABELS = { next: "Next episode", replay: "Replay", previous: "Previous", change_quality: "Quality" };
-let localError = null;
+const LABELS = { next: "Next episode", replay: "Replay", previous: "Previous", change_quality: "Quality", get_soia: "Download Soia" };
+let localJob = null; // a message of our own, shown like a job
 let drawn = "";
+let tools = {};
 
 async function start(found, first, last, download) {
-  try {
-    localError = null;
-    await api.play(found, first, last, download);
-  } catch (error) {
-    localError = message(error);
+  localJob = null;
+  if (!download && !tools.player) {
+    localJob = { title: "You need a video player", text: "Soia is free and plays everything here", menu: ["get_soia"], state: "menu" };
+  } else {
+    try {
+      await api.play(found, first, last, download);
+    } catch (error) {
+      localJob = { title: "Could not start", text: message(error), menu: [], state: "failed" };
+    }
   }
+  poll();
+}
+
+async function getSoia() {
+  localJob = null;
+  toggleSettings(false);
+  await api.get_soia();
   poll();
 }
 
 async function poll() {
   const jobs = await api.jobs();
-  if (localError) jobs.push({ id: 0, kind: "play", title: "Could not start", about: "", text: localError, menu: [], state: "failed" });
+  if (jobs.some((j) => j.kind === "soia" && j.state === "done") && !tools.soia) await drawTools();
+  if (localJob) jobs.push({ id: 0, ...localJob });
   const now = JSON.stringify(jobs);
   if (now === drawn) return; // keeps keyboard focus on the buttons
   drawn = now;
   $("#dock").replaceChildren(...jobs.map((job) => {
-    const percent = job.kind === "download" && job.state === "busy" && job.text.match(/([\d.]+)%/);
-    const state = { done: job.kind === "download" ? "Saved" : job.kind === "update" ? job.text : "Finished", failed: job.text || "Failed", menu: job.text, busy: job.text }[job.state];
+    const percent = ["download", "soia"].includes(job.kind) && job.state === "busy" && job.text.match(/([\d.]+)%/);
+    const state = { done: job.kind === "download" ? "Saved" : job.kind === "play" ? "Finished" : job.text, failed: job.text || "Failed", menu: job.text, busy: job.text }[job.state];
     const options = job.menu.filter((o) => o !== "quit" && o !== "select");
     return h("div", { class: `job ${job.state}`, role: "status" },
       h("div", { class: "row" },
         h("div", { class: "what" }, h("b", {}, [job.title, job.about].filter(Boolean).join(" · ")), h("small", { title: state }, state)),
         h("button", { class: "soft", onclick: async () => {
-          if (job.id) await api.stop(job.id); else localError = null;
+          if (job.id) await api.stop(job.id); else localJob = null;
           poll();
-        } }, job.state === "busy" || job.state === "menu" ? "Stop" : "Close")),
+        } }, job.id && ["busy", "menu"].includes(job.state) ? "Stop" : "Close")),
       percent && h("progress", { max: 100, value: percent[1] }),
       options.length > 0 && h("div", { class: "menu" }, options.map((o) =>
-        h("button", { class: "soft", onclick: async () => { await api.reply(job.id, o); poll(); } }, LABELS[o] || o))));
+        h("button", { class: "soft", onclick: async () => { if (o === "get_soia") return getSoia(); await api.reply(job.id, o); poll(); } }, LABELS[o] || o))));
   }));
   // Room below the lists, so the dock never hides their end.
   document.body.style.setProperty("--dock", $("#dock").offsetHeight + "px");
@@ -291,14 +299,20 @@ async function poll() {
 
 // Start
 
-let needs = null;
+const needs = h("div", {});
 
-function drawNeeds(missing) {
-  const lines = [];
-  if (missing.git) lines.push(["ani-cli needs Git for Windows.", "winget install Git.Git"]);
-  if (missing.player) lines.push(["To watch, install a video player.", missing.windows ? "winget install shinchiro.mpv" : "brew install --cask iina"]);
-  return lines.length ? h("div", { class: "need" }, lines.map(([text, command]) => h("div", {}, text, " ", h("code", {}, command))),
-    h("small", {}, `Run it in ${missing.windows ? "PowerShell" : "Terminal"}, then start this app again.`)) : null;
+async function drawTools() {
+  tools = await api.tools();
+  const get = h("button", { class: "primary", onclick: () => { get.disabled = true; getSoia().finally(() => { get.disabled = false; }); } }, "Download");
+  needs.replaceChildren(...[
+    !tools.git && h("div", { class: "need" }, h("div", {}, h("b", {}, "ani-cli needs Git for Windows"),
+      h("small", {}, "Run ", h("code", {}, "winget install Git.Git"), " in PowerShell, then start this app again."))),
+    !tools.soia && h("div", { class: "need" }, h("div", {}, h("b", {}, "Get Soia, the video player"),
+      h("small", {}, tools.player ? `Free and open source, about 40 MB. Until then, videos open in ${tools.player}.` : "Free and open source, about 40 MB. You need it to watch.")), get),
+  ].filter(Boolean));
+  $("#player").textContent = tools.player || "None yet";
+  $("#get").textContent = tools.soia ? "Update" : "Get Soia";
+  $("#get").hidden = tools.soia && !tools.updatable; // installed by the user, who updates it from its own menu
 }
 
 function drawSettings(s) {
@@ -331,9 +345,10 @@ async function init() {
   $("#quality").onchange = (e) => api.save({ quality: e.target.value });
   $("#dub").onchange = (e) => api.save({ dub: e.target.checked });
   $("#pick").onclick = async () => drawSettings(await api.pick_folder());
+  $("#get").onclick = getSoia;
   $("#update").onclick = async () => { toggleSettings(false); await api.update(); poll(); };
   drawSettings(await api.settings());
-  needs = drawNeeds(await api.missing());
+  await drawTools();
   setInterval(poll, 700);
   open_("popular");
 }
