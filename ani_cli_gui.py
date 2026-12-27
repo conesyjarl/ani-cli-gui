@@ -275,6 +275,7 @@ class Api:
         self._ids = itertools.count(1)
         self._relay = soia.Relay()
         self._update, self._relaunch = None, False
+        self._ending, self._ended = threading.Lock(), False
         self._tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
         for name, body in SHIMS.items():
             shim = Path(self._tmp.name, name)
@@ -445,11 +446,6 @@ class Api:
         self._relaunch = True
         self._window.destroy()
 
-    def _finish(self):
-        """After the window has closed."""
-        if self._update:
-            updater.install(self._update, updater.installed(), self._relaunch)
-
     def _add(self, kind, title, about, session):
         job = {"id": next(self._ids), "kind": kind, "title": title, "about": about, "text": "Starting…", "menu": [], "state": "busy"}
         self._jobs[job["id"]] = job | {"_session": session, "_player": None}
@@ -515,6 +511,15 @@ class Api:
             job["_session"].kill()
 
     def _quit(self):
+        """Stop everything and install a waiting update. Closing calls this more than once, from several threads."""
+        with self._ending:
+            if not self._ended:
+                self._ended = True
+                self._clean_up()
+                if self._update:
+                    updater.install(self._update, updater.installed(), self._relaunch)
+
+    def _clean_up(self):
         for job in self._jobs.values():
             if job["state"] == "menu" and not job["_player"]:  # Soia cannot go on without our relay
                 job["_session"].close()
@@ -572,6 +577,19 @@ def mac_window(window):
         view._setUseSystemAppearance_(True)
 
 
+def mac_quit(api):
+    """Make every way of closing the app end it, after _quit."""
+    import AppKit
+    from PyObjCTools import AppHelper
+
+    # Cmd+Q ends the process without closing the window first.
+    AppKit.NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+        AppKit.NSApplicationWillTerminateNotification, None, None, lambda _: api._quit()
+    )
+    # A window closed by our own code would leave the app running until the next mouse move.
+    api._window.events.closed += lambda: AppHelper.callAfter(AppKit.NSApplication.sharedApplication().terminate_, None)
+
+
 def create_window(api):
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True  # the bar moves the window, its buttons do not
     api._window = webview.create_window(
@@ -594,5 +612,7 @@ def create_window(api):
 if __name__ == "__main__":
     api = Api()
     create_window(api)
+    if not WINDOWS:
+        mac_quit(api)
     webview.start()
-    api._finish()
+    api._quit()
