@@ -11,7 +11,7 @@ It runs the real ani-cli script behind a graphical interface, so history is shar
 
 ## Install
 
-Every push builds both programs; they are attached to the run under **Actions**.
+Download the program for your system from [Releases](https://github.com/conesyjarl/ani-cli-gui/releases/latest).
 
 **Windows:** run `ani-cli-setup.exe`. It adds ani-cli to the Start menu and the desktop. It needs Git:
 
