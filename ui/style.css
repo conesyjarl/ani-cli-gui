@@ -113,28 +113,28 @@ select { height: 34px; padding: 0 10px; border: 0; border-radius: 10px; backgrou
 .job progress::-webkit-progress-value { background: var(--accent-2); }
 
 /* macOS: San Francisco, floating capsules around the window controls, and Liquid Glass */
-.mac { --bar: 60px; --edge: 24px; --round: 16px; font: 14px/1.42 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; }
+.mac { --bar: 52px; --edge: 24px; --round: 16px; font: 14px/1.42 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; }
 .mac header { gap: 12px; padding-left: 92px; background: linear-gradient(#0d0819b3, transparent); }
-.mac #home img { width: 36px; height: 36px; }
+.mac #home img { width: 34px; height: 34px; }
 .mac h1 { letter-spacing: -.026em; font-weight: 700; }
 .mac .glass, .mac .job, .mac .episodes {
   background: linear-gradient(160deg, #ffffff2e, #ffffff12 45%, #ffffff1c);
   -webkit-backdrop-filter: blur(26px) saturate(1.9) brightness(1.08);
   box-shadow: inset 0 1px .5px #ffffff73, inset 0 -1px .5px #ffffff26, inset 0 0 14px #ffffff12, 0 8px 28px #00000059;
 }
-.mac nav { padding: 4px; border-radius: 22px; }
-.mac nav button { height: 32px; border-radius: 16px; color: #f5f1ffd9; }
+.mac nav { padding: 3px; border-radius: 18px; }
+.mac nav button { height: 30px; border-radius: 15px; color: #f5f1ffd9; }
 .mac nav button[aria-current] { background: #ffffff30; }
-.mac #search, .mac #gear { height: 40px; }
-.mac #search { border-radius: 20px; }
-.mac #gear { width: 40px; }
+.mac #search, .mac #gear { height: 36px; }
+.mac #search { border-radius: 18px; }
+.mac #gear { width: 36px; }
 .mac #settings, .mac .job, .mac .episodes { border-radius: 26px; }
 .mac #settings, .mac .job { background-color: #2a1b4f99; }
 .mac .primary { background: linear-gradient(#9b62fb, #7c3aed); box-shadow: inset 0 1px .5px #ffffff8c, 0 6px 20px #7c3aed66; }
 .mac select { background: #ffffff24; }
 @supports (-apple-visual-effect: -apple-system-glass-material) {
   /* The system draws the material, its edges and its shadow. */
-  .mac .glass, .mac .job, .mac .episodes { background: none; -webkit-backdrop-filter: none; box-shadow: none; -apple-visual-effect: -apple-system-glass-material; }
+  .mac .glass, .mac #settings, .mac .job, .mac .episodes { background: none; -webkit-backdrop-filter: none; box-shadow: none; -apple-visual-effect: -apple-system-glass-material; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .mac .glass, .mac .job, .mac .episodes { background: #261a45; -webkit-backdrop-filter: none; -apple-visual-effect: none; }

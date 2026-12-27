@@ -475,6 +475,12 @@ def mac_window(window):
     native.setTitlebarAppearsTransparent_(True)
     native.setTitleVisibility_(AppKit.NSWindowTitleHidden)
     native.setStyleMask_(native.styleMask() | AppKit.NSWindowStyleMaskFullSizeContentView)
+    native.setAppearance_(AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua))
+    # An empty toolbar makes the title bar as tall as ours, which centres the window buttons in it.
+    native.setToolbar_(AppKit.NSToolbar.alloc().init())
+    native.setToolbarStyle_(AppKit.NSWindowToolbarStyleUnified)
+    # pywebview paints the title bar in the system's window colour.
+    native.contentView().superview().subviews().lastObject().setBackgroundColor_(AppKit.NSColor.clearColor())
     view = BrowserView.instances[window.uid].webview
     # Private, and what makes WebKit accept -apple-visual-effect; style.css has a fallback.
     if view.respondsToSelector_("_setUseSystemAppearance:"):

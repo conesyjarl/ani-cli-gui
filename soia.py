@@ -13,6 +13,7 @@ import platform
 import re
 import secrets
 import shutil
+import socketserver
 import ssl
 import sys
 import tarfile
@@ -95,6 +96,18 @@ def download(folder, progress, cancelled):
         shutil.rmtree(new, ignore_errors=True)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # HTTPServer also looks up its own name, for which macOS asks the user about "local networks".
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    def handle_error(self, *_):
+        pass  # players hang up whenever they like
+
+
 class Relay:
     """Fetches streams for the player on 127.0.0.1, with the headers their server wants."""
 
@@ -113,9 +126,7 @@ class Relay:
             def log_message(self, *_):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
-        self.server.handle_error = lambda *_: None  # players hang up whenever they like
+        self.server = Server(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def add(self, referer, origin):
