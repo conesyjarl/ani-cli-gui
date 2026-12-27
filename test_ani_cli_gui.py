@@ -18,7 +18,9 @@ from pathlib import Path
 import webview
 
 import ani_cli_gui as gui
+import links
 import soia
+import updater
 
 # ani-cli prefers curl_firefox135 over curl, so a stub with that name takes over its requests.
 SHOW = 'external_ids:{anilist:["%s"],mal:["%s"]},title:{english:"%s"},format:"TV"}'
@@ -105,13 +107,26 @@ def check_api(api, tmp):
         assert job["state"] == state, job
         api.stop(job["id"])
 
+    # Without our links ani-cli has to find them itself, and without room for our shortcuts it runs as it is.
+    fast, speed_up = links.get, links.speed_up
+    for name, broken in (("get", lambda *_, **__: "a page from a changed site"), ("speed_up", lambda _: None)):
+        setattr(links, name, broken)
+        before = played()
+        api.play(show, "2", "2", False)
+        job = wait(menu(2), f"menu without {name}")
+        wait(lambda: played() == before + 1, f"an episode without {name}")
+        api.stop(job["id"])
+        links.get, links.speed_up = fast, speed_up
+
     # Stop must take down what ani-cli started, not only the shell.
+    links.speed_up = lambda _: None  # so that it searches
     api.play(show | {"query": "slow"}, "1", "1", False)
     wait(lambda: api._jobs and list(api._jobs.values())[0]["_session"].pid, "start")
     time.sleep(1)
     api.stop(api.jobs()[0]["id"])
     time.sleep(4)
     assert not (tmp / "late").exists(), "a child outlived Stop"
+    links.speed_up = speed_up
 
 
 def serve(answer):
@@ -160,6 +175,75 @@ def check_relay():
         raise AssertionError("the relay answered without its key")
     except urllib.error.HTTPError as e:
         assert e.code == 404
+
+
+def check_links():
+    server = lambda name, url, form: (
+        f'{{server:"{name}",headers:{{Referer:"https://r.example/x",}},streams:[{{url:"{url}",format:"{form}",quality:"480p"}}]}}'
+    )
+    page = (
+        'a=1;c[0]={language:"en",file:"https://s/shared.vtt"};tracks:[{track:"sub",providers:['
+        '{provider:"p",subtitles:[{language:"de",file:"https://s/de.vtt"},{language:"en",file:"https://s/1.vtt"},'
+        '{language:"en-US",file:"https://s/2.vtt",default:true}],servers:['
+        + ",".join([server("dead", "https://v/dead.m3u8", "hls"), server("one", "https://v/x/m.m3u8?t=1", "hls")])
+        + ']},{provider:"q",subtitles:c,servers:[' + server("two", "https://v/2.mp4", "mp4") + "]}]}],config:{}"
+    )
+    playlist = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="/a.m3u8"\n#EXT-X-STREAM-INF:RESOLUTION=640x360\nlow.m3u8\n'
+    playlist += "#EXT-X-STREAM-INF:RESOLUTION=1920x1080\nhttps://w/high.m3u8\n"
+    asked, old = [], links.get
+
+    def get(url, *headers, **_):
+        asked.append((url, headers))
+        return page if "/watch/" in url else playlist if "m.m3u8" in url else ""
+
+    links.get = get
+    found = links.resolve('x\nmiruro_base="https://site"\n', "1:abc:2", "7", False).splitlines()
+    assert found == [
+        "1080p one >https://w/high.m3u8|https://r.example/x|https://r.example|1|https://v/a.m3u8|https://s/2.vtt",
+        "480p two >https://v/2.mp4|https://r.example/x|https://r.example|0||https://s/shared.vtt",
+        "360p one >https://v/x/low.m3u8|https://r.example/x|https://r.example|1|https://v/a.m3u8|https://s/2.vtt",
+    ], found
+    assert asked[0][0] == "https://site/watch/abc/x?ep=7"
+    assert ("https://v/x/m.m3u8?t=1", ("Origin: https://r.example", "Referer: https://r.example/x")) in asked
+    assert links.resolve('\nmiruro_base="https://site"\n', "1:abc:2", "7", True) == ""
+    links.get = old
+
+
+def check_updater(tmp):
+    data, folder = b"installer", tmp / "update"
+    asset = {
+        "name": "setup",
+        "browser_download_url": serve(lambda *_: (200, data)) + "/setup",
+        "size": len(data),
+        "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+    }
+    old, updater.github.newest = updater.github.newest, lambda *_: (tag, asset)
+    tag = "v" + updater.VERSION
+    assert updater.fetch(folder) is None
+    tag = "v10.0"  # newer than 9.9 only when compared as numbers
+    version, file = updater.fetch(folder)
+    assert version == "10.0" and file.read_bytes() == data
+    file.write_bytes(b"half")
+    assert updater.fetch(folder)[1].read_bytes() == data, "kept a damaged download"
+    tag = "v0.1"
+    assert updater.fetch(folder) is None and not list(folder.iterdir()), "an old installer was left behind"
+    updater.github.newest = old
+
+
+def check_players(api):
+    del os.environ["ANI_CLI_PLAYER"]
+    old, gui.find_players = gui.find_players, lambda: found
+    found = ["soia-mpv", "vlc"]
+    assert gui.find_player() == "soia-mpv"
+    api.save({"player": "vlc"})
+    assert gui.find_player() == "vlc"
+    found = ["mpv"]
+    assert gui.find_player() == "mpv", "no other player while the chosen one is missing"
+    found = []
+    assert gui.find_player() is None
+    api.save({"player": "soia-mpv"})
+    gui.find_players = old
+    os.environ["ANI_CLI_PLAYER"] = "fakeplayer"
 
 
 def check_download(tmp):
@@ -228,6 +312,25 @@ def check_window(window, tmp):
     wait(lambda: "Episode 2" in text(".job"), "the player bar")
     wait(lambda: (tmp / "played").read_text().count("\n") == before + 1, "episode 2 played")
 
+    # 1 -> 2 (a film) -> 3 -> 4 (not out yet), plus an OVA and a manga that are not seasons
+    js("""
+      const node = (id, format, more) => ({ id, idMal: id, type: "ANIME", format, status: "FINISHED", episodes: 12,
+        title: { english: "Part " + id }, startDate: { year: 2000 + id }, coverImage: {}, ...more });
+      const to = (...links) => ({ relations: { edges: links.map(([relationType, node]) => ({ relationType, node })) } });
+      anilist = async (query, { ids }) => ids.map((id) => ({
+        1: node(1, "TV", to(["SEQUEL", node(2, "MOVIE")], ["PREQUEL", node(9, "OVA")], ["PREQUEL", node(8, "MANGA", { type: "MANGA" })])),
+        2: node(2, "MOVIE", to(["SEQUEL", node(3, "TV")], ["PREQUEL", node(1, "TV")])),
+        3: node(3, "TV", to(["SEQUEL", node(4, "TV", { status: "NOT_YET_RELEASED" })])),
+      })[id]).filter(Boolean);
+      show({ anilist: 1, mal: 11, title: "First Show" });
+    """)
+    wait(lambda: js("document.querySelectorAll('.season option').length") == 3, "seasons")
+    names = js("[...document.querySelectorAll('.season option')].map((o) => o.textContent)")
+    assert names == ["Part 1 · 2001", "Part 2 · film · 2002", "Part 3 · 2003"], names
+    js("const s = document.querySelector('.season select'); s.selectedIndex = 2; s.dispatchEvent(new Event('change'))")
+    wait(lambda: text(".about h1") == "Part 3", "the third season")
+    assert js("document.querySelector('.season select')?.selectedIndex ?? 2") == 2
+
 
 def main():
     tmp = Path(tempfile.mkdtemp())
@@ -242,6 +345,7 @@ def main():
     }
     gui.DATA = tmp / "data"
     gui.fetch = lambda url: CHART
+    links.get = lambda url, *_, **__: STREAM
     api = gui.Api()
     window = gui.create_window(api)
     result = []
@@ -250,6 +354,9 @@ def main():
         try:
             assert api.chart("popular", 0)[0] == {"mal": 22, "title": "Zweite & <Schöne>"}
             check_relay()
+            check_links()
+            check_updater(tmp)
+            check_players(api)
             check_download(tmp)
             check_api(api, tmp)
             check_soia(api, tmp)

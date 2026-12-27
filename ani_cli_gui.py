@@ -18,13 +18,15 @@ from pathlib import Path
 
 import webview
 
+import links
 import soia
+import updater
 
 WINDOWS = sys.platform == "win32"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
 HERE = Path(__file__).resolve().parent
 DATA = Path.home() / ".local/share/ani-cli-gui"
-DEFAULTS = {"quality": "best", "dub": False, "folder": str(Path.home() / "Downloads")}
+DEFAULTS = {"quality": "best", "dub": False, "player": "soia-mpv", "folder": str(Path.home() / "Downloads")}
 MAL_CHARTS = {"popular": "bypopularity", "airing": "airing"}
 MAL_ROW = re.compile(r'id="#area(\d+)"[^>]*class="hoverinfo_trigger">([^<]+)</a></h3>')
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -112,13 +114,31 @@ def tool_path():
     return os.pathsep.join([os.environ.get("PATH", ""), *EXTRA_PATHS])
 
 
+def find_players():
+    """The players on this computer, by their names in PLAYERS."""
+    names = ("mpv.exe", "vlc.exe") if WINDOWS else ("iina-cli", "mpv", "vlc")
+    found = [n for n in names if shutil.which(n, path=tool_path())]
+    return ["soia-mpv", *found] if soia.find(DATA / "soia") else found
+
+
 def find_player():
+    """The chosen player, or another one while that is missing."""
     if os.environ.get("ANI_CLI_PLAYER"):
         return os.environ["ANI_CLI_PLAYER"]
-    if soia.find(DATA / "soia"):
-        return "soia-mpv"
-    names = ("mpv.exe", "vlc.exe") if WINDOWS else ("iina-cli", "mpv", "vlc")
-    return next((n for n in names if shutil.which(n, path=tool_path())), None)
+    found, wanted = find_players(), read_settings()["player"]
+    return wanted if wanted in found else next(iter(found), None)
+
+
+def read_settings():
+    try:
+        return DEFAULTS | json.loads((DATA / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return dict(DEFAULTS)
+
+
+def script_version(file):
+    found = re.search(r'^version_number="([\d.]+)"', file.read_text(encoding="utf-8"), re.M) if file.exists() else None
+    return updater.number(found[1]) if found else []
 
 
 def fetch(url):
@@ -147,9 +167,9 @@ def read_history(path):
 
 
 class Session:
-    """One ani-cli run. Iterating gives (kind, data): list, menu, play, closed, output and finally exit."""
+    """One ani-cli run. Iterating gives (kind, data): list, episode, links, menu, play, closed, output, and finally exit."""
 
-    def __init__(self, workdir, args, query="", **env):
+    def __init__(self, workdir, args, query="", script=None, **env):
         self.bash, self.pid, self.events = find_bash(), None, queue.Queue()
         if not self.bash:
             raise RuntimeError("Git for Windows is not installed")
@@ -162,7 +182,7 @@ class Session:
                 "TERM": "dumb",
                 "ANI_CLI_MENU": "fzf",
                 "ANI_GUI_SHIMS": self._sh_path(workdir),
-                "ANI_GUI_SCRIPT": (DATA / "ani-cli").as_posix(),
+                "ANI_GUI_SCRIPT": (script or DATA / "ani-cli").as_posix(),
                 "ANI_GUI_QUERY": query.lstrip("- "),  # "-D" would be an option, and erase the history
             }
             | env,
@@ -191,8 +211,9 @@ class Session:
                 block = ("list", None, [])
             elif line.startswith("@@MENU "):
                 block = ("menu", line[7:], [])
-            elif line.startswith("@@PLAY "):
-                self.events.put(("play", line[7:]))
+            elif line.startswith(("@@PLAY ", "@@EPISODE ", "@@LINKS ")):
+                kind, _, about = line[2:].partition(" ")
+                self.events.put((kind.lower(), about))
             elif line == "@@CLOSED":
                 self.events.put(("closed", None))
             elif line == "@@END" and block:
@@ -253,21 +274,24 @@ class Api:
         self._jobs = {}
         self._ids = itertools.count(1)
         self._relay = soia.Relay()
+        self._update, self._relaunch = None, False
         self._tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
         for name, body in SHIMS.items():
             shim = Path(self._tmp.name, name)
             shim.write_text(body, encoding="utf-8", newline="\n")
             shim.chmod(0o755)
         # A private copy, because "ani-cli -U" patches the script in place.
-        if not (DATA / "ani-cli").exists():
+        if script_version(DATA / "ani-cli") < script_version(HERE / "bundled/ani-cli"):
             DATA.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(HERE / "bundled/ani-cli", DATA / "ani-cli")
 
     # Browsing
 
     def tools(self):
-        path, player = soia.find(DATA / "soia"), find_player()
+        path, player, found = soia.find(DATA / "soia"), find_player(), find_players()
         return {
+            "version": updater.VERSION,
+            "players": [{"id": p, "name": PLAYERS[p], "found": p in found} for p in dict.fromkeys(["soia-mpv", *found])],
             "git": bool(find_bash()),
             "soia": bool(path),
             "updatable": bool(path) and Path(path).is_relative_to(DATA),
@@ -297,16 +321,48 @@ class Api:
                 error = e
                 continue
             if episodes:
-                return {"query": title, "index": index, "name": items[index - 1]["title"], "episodes": episodes}
+                item = items[index - 1]
+                return {"query": title, "index": index, "name": item["title"], "line": item["line"], "episodes": episodes}
         raise error
+
+    def cached(self, name):
+        """What the page remembered under this name, or None."""
+        try:
+            return json.loads(self._cache_file(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def remember(self, name, data):
+        file = self._cache_file(name)
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(json.dumps(data), encoding="utf-8")
+
+    @staticmethod
+    def _cache_file(name):
+        if not re.fullmatch(r"[a-z0-9-]+", name):
+            raise ValueError("not a cache name")
+        return DATA / "cache" / f"{name}.json"
+
+    def _script(self):
+        """The ani-cli to run: with our shortcuts, or as it is if a new version does not have room for them."""
+        text = (DATA / "ani-cli").read_text(encoding="utf-8")
+        fast, file = links.speed_up(text), Path(self._tmp.name, "ani-cli")
+        if fast and not (file.exists() and file.read_text(encoding="utf-8") == fast):
+            file.write_text(fast, encoding="utf-8", newline="\n")
+        return text, file if fast else None
+
+    def _answer(self, name, text):
+        file = Path(self._tmp.name, name)
+        file.with_suffix(".new").write_text(text, encoding="utf-8", newline="\n")
+        file.with_suffix(".new").rename(file)  # complete from the moment the script sees it
 
     def _list(self, query, anilist=None, mal=None):
         """Run ani-cli as far as its menus. Returns (shows, index of the wanted one, its episodes)."""
         items, index, last = [], None, ""
         with tempfile.TemporaryDirectory(dir=self._tmp.name, ignore_cleanup_errors=True) as hist:
             # The debug player only prints links, so a film with a single episode does not start playing.
-            env = {"ANI_CLI_PLAYER": "debug", "ANI_CLI_HIST_DIR": Path(hist).as_posix()}
-            session = Session(self._tmp.name, [], query, **env)
+            env = {"ANI_CLI_PLAYER": "debug", "ANI_CLI_HIST_DIR": Path(hist).as_posix(), "ANI_GUI_LISTING": "1"}
+            session = Session(self._tmp.name, [], query, self._script()[1], **env)
             try:
                 for kind, data in session:
                     if kind == "output":
@@ -321,6 +377,8 @@ class Api:
                             return items, None, []
                     elif kind == "menu" and data[0].startswith("Select anime"):
                         session.reply(data[1][index - 1])
+                    elif kind == "episode":  # there is only one, so ani-cli did not ask
+                        return items, index, [data]
                     elif kind == "menu":
                         return items, index, data[1]
                     elif data:
@@ -334,15 +392,13 @@ class Api:
     def _item(line):
         ids, _, title = line.partition("\t")
         anilist, _, mal = (ids + "::").split(":")[:3]
-        return {"anilist": int(anilist or 0), "mal": int(mal or 0), "title": title}
+        return {"anilist": int(anilist or 0), "mal": int(mal or 0), "title": title, "line": line}
 
     # Playing and downloading
 
     def play(self, show, first, last, download):
         settings = self.settings()
         args = ["-S", str(show["index"]), "-e", first if first == last else f"{first}-{last}", "-q", settings["quality"]]
-        if find_player() == "vlc.exe" and "ANI_CLI_PLAYER" not in os.environ:
-            args.insert(0, "-v")  # on Windows ani-cli only looks for mpv; first, so that -d still wins
         args += ["--dub"] * settings["dub"] + ["-d"] * download
         saved = None
         if download:
@@ -352,7 +408,7 @@ class Api:
             for job in [j for j in self._jobs.values() if j["kind"] == "play"]:
                 self.stop(job["id"])
         episodes = f"Episode {first}" if first == last else f"Episodes {first}–{last}"
-        self._start("download" if download else "play", show["name"], episodes, saved, args, show["query"])
+        self._start("download" if download else "play", show["name"], episodes, saved, args, show)
 
     def update(self):
         self._start("update", "ani-cli", "Checking for a new version…", None, ["-U"])
@@ -372,16 +428,43 @@ class Api:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def check_update(self):
+        """Download a newer version of this app. It is installed when the app closes."""
+        if not updater.installed() or self._update:
+            return
+        try:
+            found = updater.fetch(DATA / "update")
+        except (OSError, RuntimeError, ValueError):
+            return  # the next start tries again
+        if found:
+            version, self._update = found
+            job = self._add("app", f"ani-cli {version}", "", Cancel())
+            job.update(text="Installs when you close the app", menu=["install"], state="menu")
+
+    def install_update(self):
+        self._relaunch = True
+        self._window.destroy()
+
+    def _finish(self):
+        """After the window has closed."""
+        if self._update:
+            updater.install(self._update, updater.installed(), self._relaunch)
+
     def _add(self, kind, title, about, session):
         job = {"id": next(self._ids), "kind": kind, "title": title, "about": about, "text": "Starting…", "menu": [], "state": "busy"}
         self._jobs[job["id"]] = job | {"_session": session, "_player": None}
         return self._jobs[job["id"]]
 
-    def _start(self, kind, title, about, saved, args, query=""):
-        env = {"ANI_CLI_DOWNLOAD_DIR": Path(self.settings()["folder"]).as_posix()}
-        if find_player() == "soia-mpv":
-            env |= {"ANI_CLI_PLAYER": "soia-mpv", "ANI_GUI_SOIA": Path(soia.find(DATA / "soia")).as_posix()}
-        session = Session(self._tmp.name, args, query, **env)
+    def _start(self, kind, title, about, saved, args, show=None):
+        env, script = {"ANI_CLI_DOWNLOAD_DIR": Path(self.settings()["folder"]).as_posix()}, None
+        if player := find_player():
+            env["ANI_CLI_PLAYER"] = player
+        if player == "soia-mpv":
+            env["ANI_GUI_SOIA"] = Path(soia.find(DATA / "soia")).as_posix()
+        if show and (script := self._script()[1]):
+            env |= {"ANI_GUI_SHOW": show["line"], "ANI_GUI_EPISODES": "\n".join(show["episodes"])}
+            args = ["-S", "1", *args[2:]]  # the only one in that list
+        session = Session(self._tmp.name, args, show["query"] if show else "", script, **env)
         job = self._add(kind, title, about, session)
         threading.Thread(target=self._follow, args=(job, session, saved), daemon=True).start()
 
@@ -391,10 +474,15 @@ class Api:
                 job["text"] = data
             elif kind == "play":
                 job["_player"] = data
-                file = Path(self._tmp.name, f"play-{data}")
-                args = file.with_suffix(".args").read_text(encoding="utf-8").splitlines()
-                file.with_suffix(".new").write_text(soia.address(self._relay, args), encoding="utf-8")
-                file.with_suffix(".new").rename(file)  # complete from the moment the shim sees it
+                args = Path(self._tmp.name, f"play-{data}.args").read_text(encoding="utf-8").splitlines()
+                self._answer(f"play-{data}", soia.address(self._relay, args))
+            elif kind == "links":
+                pid, show, episode, mode = data.split(" ")
+                try:
+                    found = links.resolve(self._script()[0], show, episode, mode == "dub")
+                except Exception:  # whatever the site sends must not stop ani-cli, which then looks for itself
+                    found = ""
+                self._answer(f"links-{pid}", found)
             elif kind == "closed":
                 job["_player"] = None
             elif kind == "menu":
@@ -437,10 +525,7 @@ class Api:
     # Settings
 
     def settings(self):
-        try:
-            return DEFAULTS | json.loads((DATA / "settings.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return dict(DEFAULTS)
+        return read_settings()
 
     def save(self, changes):
         settings = self.settings() | {k: v for k, v in changes.items() if k in DEFAULTS}
@@ -507,5 +592,7 @@ def create_window(api):
 
 
 if __name__ == "__main__":
-    create_window(Api())
+    api = Api()
+    create_window(api)
     webview.start()
+    api._finish()

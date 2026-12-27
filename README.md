@@ -2,11 +2,14 @@
 
 A desktop app for [ani-cli](https://github.com/pystardust/ani-cli) on Windows and Apple Silicon Macs.
 It runs the real ani-cli script behind a graphical interface, so history is shared with the command line version.
+The app only takes over the slow part, asking the video servers, and asks them all at once.
 
 - Popular and airing shows from MyAnimeList
 - Covers, scores and descriptions from AniList; episode names and pictures from ani.zip
+- All seasons of a show in one menu
 - Continue watching, episode ranges, downloads, quality and dub
-- Plays in [Soia](https://github.com/FengZeng/soia), which the app downloads for you
+- Plays in [Soia](https://github.com/FengZeng/soia), which the app downloads for you, or in mpv, VLC or IINA
+- Updates itself from this repository's releases
 - Liquid Glass on macOS 26 and newer, a frosted version of it before that
 
 ## Install
@@ -25,7 +28,10 @@ Downloads also need `winget install yt-dlp.yt-dlp`, which brings ffmpeg.
 
 **Player:** press **Download** on the first page. The app fetches the newest Soia for your computer from its GitHub
 releases, checks it against the published SHA-256 and keeps it in `~/.local/share/ani-cli-gui/soia`. A Soia you installed
-yourself is used too. Without Soia, episodes open in mpv or VLC, or in IINA on a Mac.
+yourself is used too. Without Soia, episodes open in mpv or VLC, or in IINA on a Mac; the settings let you choose one.
+
+**Updates:** the app looks for a new release when it starts, downloads it, and installs it when you close the app or press
+**Restart now**. This needs a public repository.
 
 The programs are not signed. Windows may show "Windows protected your PC" (More info > Run anyway).
 On macOS, allow the first start under System Settings > Privacy & Security.
@@ -33,9 +39,9 @@ On macOS, allow the first start under System Settings > Privacy & Security.
 ## Use
 
 - Click a show, then an episode. The arrow beside an episode downloads it; **Several…** takes a range.
-- Quality, dub, download folder and updates for Soia and ani-cli are behind the button at the top right.
+- Quality, dub, download folder, player and updates for Soia and the video search are behind the button at the top right.
 - If Soia stays on "Loading", press **Replay**: its sound sometimes fails to start.
-- When videos stop loading, update ani-cli first: the site changes often and ani-cli follows it.
+- When videos stop loading, update the video search first: the site changes often and ani-cli follows it.
 
 ## Develop
 
@@ -47,7 +53,8 @@ python ani_cli_gui.py
 python test_ani_cli_gui.py
 ```
 
-[build.yml](.github/workflows/build.yml) has the packaging commands. `icon.png` is `ui/logo.svg` at 1024 pixels.
+[build.yml](.github/workflows/build.yml) has the packaging commands. For a new version, change `VERSION` in `updater.py` and
+publish both built files as a release with the tag `v` and that number. `icon.png` is `ui/logo.svg` at 1024 pixels.
 
 GPL-3.0, like the bundled ani-cli. ani-cli streams from a third-party site that is not a licensed
 distributor; read its [disclaimer](https://github.com/pystardust/ani-cli/blob/master/disclaimer.md).

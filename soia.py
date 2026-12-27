@@ -6,15 +6,12 @@ and every part of it points at a relay in this process that adds the headers.
 """
 
 import base64
-import hashlib
-import json
 import os
 import platform
 import re
 import secrets
 import shutil
 import socketserver
-import ssl
 import sys
 import tarfile
 import threading
@@ -25,12 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
-import certifi
+import github
+from links import AGENT
 
-LATEST = "https://api.github.com/repos/FengZeng/soia/releases/latest"
-AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-# A packaged Python on macOS does not know where the system keeps its certificate authorities.
-TLS = ssl.create_default_context(cafile=certifi.where())
 MEDIA = {".ts", ".aac", ".m4s", ".m4a", ".mp4", ".mp3", ".vtt", ".m3u8"}
 
 
@@ -46,15 +40,9 @@ def find(folder):
 
 
 def newest():
-    """The name, address, size and SHA-256 of the latest build for this computer."""
     arm = platform.machine().lower() in ("arm64", "aarch64")
     ending = f"Windows-{'arm64' if arm else 'x64'}-portable.zip" if sys.platform == "win32" else "macOS-arm64.app.tar.gz"
-    with urllib.request.urlopen(LATEST, timeout=20, context=TLS) as answer:
-        release = json.load(answer)
-    asset = next((a for a in release["assets"] if a["name"].endswith(ending)), None)
-    if not asset or not str(asset.get("digest")).startswith("sha256:"):
-        raise RuntimeError("Soia has no build for this computer")
-    return asset
+    return github.newest("FengZeng/soia", ending)[1]
 
 
 def download(folder, progress, cancelled):
@@ -64,18 +52,8 @@ def download(folder, progress, cancelled):
     shutil.rmtree(new, ignore_errors=True)
     new.mkdir(parents=True)
     try:
-        archive, digest, done = new / asset["name"], hashlib.sha256(), 0
-        request = urllib.request.urlopen(asset["browser_download_url"], timeout=30, context=TLS)
-        with request as answer, archive.open("wb") as file:
-            while block := answer.read(1 << 18):
-                if cancelled():
-                    raise RuntimeError("Cancelled")
-                file.write(block)
-                digest.update(block)
-                done += len(block)
-                progress(f"{done / asset['size']:.0%} of {asset['size'] / 1e6:.0f} MB")
-        if "sha256:" + digest.hexdigest() != asset["digest"]:
-            raise RuntimeError("The download was damaged. Try again")
+        archive = new / asset["name"]
+        github.save(asset, archive, progress, cancelled)
         progress("Unpacking…")
         if archive.suffix == ".zip":
             with zipfile.ZipFile(archive) as z:
@@ -153,7 +131,7 @@ class Relay:
         if request.headers.get("Range"):
             headers["Range"] = request.headers["Range"]
         try:
-            upstream = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30, context=TLS)
+            upstream = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30, context=github.TLS)
         except urllib.error.HTTPError as e:
             return self._fail(request, e.code)
         except OSError:

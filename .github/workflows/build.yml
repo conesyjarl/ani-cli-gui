@@ -28,7 +28,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           iscc=$(command -v iscc || echo "/c/Program Files (x86)/Inno Setup 6/ISCC.exe")
-          "$iscc" installer.iss
+          version=$(python -c "import updater; print(updater.VERSION)")
+          MSYS2_ARG_CONV_EXCL='*' "$iscc" "/DVersion=$version" installer.iss
       - name: Install it and check that the app starts
         if: runner.os == 'Windows'
         shell: pwsh
