@@ -1,5 +1,6 @@
 """A desktop window for ani-cli: runs the real script and answers its menus from an HTML interface."""
 
+import base64
 import html
 import itertools
 import json
@@ -369,10 +370,23 @@ class Api:
         return self.save({"folder": folder[0]} if folder else {})
 
 
+def page():
+    """The interface as one document. Loaded from files, pywebview would serve it from a local web
+    server, and macOS holds that back behind an "allow to find devices on local networks" prompt."""
+    read = lambda name: (HERE / "ui" / name).read_text(encoding="utf-8")
+    logo = "data:image/svg+xml;base64," + base64.b64encode(read("logo.svg").encode()).decode()
+    return (
+        read("index.html")
+        .replace('<link rel="stylesheet" href="style.css">', f"<style>{read('style.css')}</style>")
+        .replace('src="logo.svg"', f'src="{logo}"')
+        .replace('<script src="app.js"></script>', f"<script>{read('app.js')}</script>")
+    )
+
+
 def create_window(api):
     api._window = webview.create_window(
         "ani-cli",
-        str(HERE / "ui/index.html"),
+        html=page(),
         js_api=api,
         width=1240,
         height=800,
