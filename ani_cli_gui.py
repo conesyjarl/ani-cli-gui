@@ -616,3 +616,5 @@ if __name__ == "__main__":
         mac_quit(api)
     webview.start()
     api._quit()
+    # A call from the page that was still running waits for the closed window forever, and Python would wait for it.
+    os._exit(0)
