@@ -2,7 +2,9 @@
 
 import hashlib
 import io
+import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -230,6 +232,45 @@ def check_updater(tmp):
     updater.github.newest = old
 
 
+def check_watchlist(api):
+    a, b = {"anilist": 1, "mal": 11, "title": "A <b>"}, {"anilist": 0, "mal": 22, "title": "B"}
+    assert api.watchlist() == []
+    api.keep(a, True)
+    assert api.keep(b, True) == [b, a] == api.watchlist()
+    assert api.keep({"anilist": 1, "title": "A"}, True) == [{"anilist": 1, "mal": 0, "title": "A"}, b], "the same show twice"
+    assert api.keep({"anilist": 5, "mal": 22, "title": "B"}, False) == [{"anilist": 1, "mal": 0, "title": "A"}]
+    assert api.keep({"anilist": 1, "title": "A"}, False) == []
+
+    def fetch(url):
+        asked.append(url)
+        if "nobody" in url:
+            raise RuntimeError("curl: (22) The requested URL returned error: 400")
+        offset = int(re.search(r"offset=(\d+)", url)[1])
+        row = {"anime_title": 86, "num_watched_episodes": 3, "anime_num_episodes": 11}
+        return json.dumps([row | {"anime_id": n} for n in range(offset, min(offset + 300, 301))])
+
+    asked, old, gui.fetch = [], gui.fetch, fetch
+    for wrong in ("", "a", "no spaces", "../../etc", "https://example.com/profile/x?y"):
+        try:
+            api.connect_mal(wrong)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"accepted {wrong!r}")
+    assert not asked
+    try:
+        api.connect_mal("nobody")
+        raise AssertionError("connected to a list that is not there")
+    except RuntimeError as error:
+        assert "nobody" in str(error)
+    assert api.settings()["mal"] == ""
+    assert api.connect_mal(" https://myanimelist.net/profile/Some_one ")["mal"] == "Some_one"
+    rows = api.mal_list(6)
+    assert len(rows) == 301 and rows[300] == {"mal": 300, "title": "86", "seen": 3, "of": 11}
+    assert "/animelist/Some_one/load.json?status=6&offset=300" in asked[-1]
+    api.save({"mal": ""})
+    gui.fetch = old
+
+
 def check_players(api):
     del os.environ["ANI_CLI_PLAYER"]
     old, gui.find_players = gui.find_players, lambda: found
@@ -314,7 +355,7 @@ def check_window(window, tmp):
 
     # 1 -> 2 (a film) -> 3 -> 4 (not out yet), plus an OVA and a manga that are not seasons
     js("""
-      const node = (id, format, more) => ({ id, idMal: id, type: "ANIME", format, status: "FINISHED", episodes: 12,
+      window.node = (id, format, more) => ({ id, idMal: id, type: "ANIME", format, status: "FINISHED", episodes: 12,
         title: { english: "Part " + id }, startDate: { year: 2000 + id }, coverImage: {}, ...more });
       const to = (...links) => ({ relations: { edges: links.map(([relationType, node]) => ({ relationType, node })) } });
       anilist = async (query, { ids }) => ids.map((id) => ({
@@ -330,6 +371,43 @@ def check_window(window, tmp):
     js("const s = document.querySelector('.season select'); s.selectedIndex = 2; s.dispatchEvent(new Event('change'))")
     wait(lambda: text(".about h1") == "Part 3", "the third season")
     assert js("document.querySelector('.season select')?.selectedIndex ?? 2") == 2
+
+    # The banner: only shows with a picture, changes by itself, and stops when told to
+    js("""
+      for (const [id, bannerImage] of [[1, "https://x.invalid/1.jpg"], [2, null], [3, "https://x.invalid/3.jpg"]])
+        learn(node(id, "TV", { bannerImage, genres: ["Drama"], coverImage: { color: "#ff0000" } }));
+      charts.airing = [1, 2, 3].map((anilist) => ({ anilist, title: "" }));
+      open_("airing");
+      document.head.append(h("style", {}, ".dot::before { animation-duration: .5s !important }"));
+    """)
+    on = lambda: text(".slide.on h1")
+    awake = lambda check: js("document.body.classList.remove('asleep')") or check()  # another window may be in front
+    wait(lambda: js("document.querySelectorAll('.slide').length") == 2, "the banner")
+    assert on() == "Part 1"
+    wait(lambda: awake(lambda: on() == "Part 3"), "the second banner")
+    wait(lambda: awake(lambda: on() == "Part 1"), "the first banner again")
+    js("document.querySelector('.pause').click()")
+    before = on()
+    time.sleep(1.2)
+    awake(lambda: None)
+    assert on() == before, "the banner went on after Pause"
+
+    js("document.querySelector('.slide.on .keep').click()")
+    wait(lambda: "✓" in text(".slide.on .keep"), "the show to be kept")
+    js("document.querySelector('nav [data-view=list]').click()")
+    wait(lambda: text(".card b") == before and js("!!document.querySelector('form.need')"), "my list")
+    assert js("document.querySelector('nav [data-view=mal]').hidden")
+    old, gui.fetch = gui.fetch, lambda _: json.dumps(
+        [{"anime_id": 22, "anime_title": "x", "num_watched_episodes": 2, "anime_num_episodes": 3}]
+    )
+    js("document.querySelector('form.need input').value = 'someone'; document.querySelector('form.need').requestSubmit()")
+    wait(lambda: text(".card small") == "Episode 2 of 3", "the MyAnimeList tab")
+    assert js("document.querySelector('nav button').innerText") == "MyAnimeList" and not js("document.querySelector('nav button').hidden")
+    js("document.querySelector('.card').click()")
+    wait(lambda: "Continue with episode 3" in text(".about .primary"), "progress from MyAnimeList")
+    js("document.querySelector('#connect').click()")
+    wait(lambda: js("document.querySelector('nav [data-view=mal]').hidden"), "the tab to go away")
+    gui.fetch = old
 
 
 def main():
@@ -357,6 +435,7 @@ def main():
             check_links()
             check_updater(tmp)
             check_players(api)
+            check_watchlist(api)
             check_download(tmp)
             check_api(api, tmp)
             check_soia(api, tmp)

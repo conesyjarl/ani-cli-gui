@@ -8,7 +8,7 @@ let current = () => open_("popular");
 let back = current;
 const meta = new Map(); // AniList details by "a<AniList id>" and "m<MAL id>"
 const charts = {};
-const titles = { popular: "Popular on MyAnimeList", airing: "Airing now" };
+const titles = { popular: ["Popular on MyAnimeList", "人気"], airing: ["Airing now", "放送中"] };
 
 // Text from the web only ever becomes text nodes and attributes here, never HTML.
 function h(tag, props, ...children) {
@@ -33,12 +33,18 @@ function icon(path) {
 }
 const PLAY = "M7 4.500v15l12-7.500Z";
 const SAVE = "M12 4v11m-5-4.500 5 5 5-5M5 20h14";
+const PAUSE = "M8 5v14M16 5v14";
 
 const picture = (url, sizes) => url && /^https:\/\//.test(url) &&
   h("img", { src: url, ...sizes, alt: "", loading: "lazy", decoding: "async", draggable: "false", onerror: (e) => e.target.remove() });
 // The big version only for sharp screens; it is four times the download.
 const cover = (m) => m && picture(m.coverImage.large, { srcset: `${m.coverImage.large} 1x, ${m.coverImage.extraLarge} 2x` });
 const background = (url) => (url && /^https:\/\/[^"\\]+$/.test(url) ? `background-image:url("${url}")` : null);
+// Every show brings its own colour, which style.css uses as --c.
+const colour = (m) => (/^#[0-9a-f]{6}$/i.test(m?.coverImage.color) ? `--c:${m.coverImage.color};` : "");
+const chips = (m) => h("div", { class: "chips" }, (m?.genres || []).slice(0, 4).map((g) => h("span", {}, g)));
+const score = (m) => m?.averageScore && "★ " + (m.averageScore / 10).toFixed(1);
+const heading = (text, japanese) => h("h1", { class: "loud" }, h("span", {}, text), japanese && h("i", { "aria-hidden": "true", lang: "ja" }, japanese));
 const plain = (text) => new DOMParser().parseFromString(text || "", "text/html").body.textContent.replace(/\n{2,}/g, "\n").trim();
 const note = (title, text, button) => h("div", { class: "note" }, h("strong", {}, title), text, button);
 const loading = (text) => h("div", { class: "note", role: "status" }, h("div", { class: "spinner" }), text);
@@ -46,7 +52,7 @@ const message = (error) => String(error.message || error);
 
 const DAY = 864e5;
 const NODE = "id idMal type format status episodes title{english romaji} startDate{year month day}";
-const FIELDS = `${NODE} coverImage{large extraLarge} bannerImage description format seasonYear averageScore`;
+const FIELDS = `${NODE} coverImage{large extraLarge color} genres bannerImage description format seasonYear averageScore`;
 
 async function anilist(query, variables) {
   const answer = await fetch("https://graphql.anilist.co", {
@@ -99,49 +105,156 @@ function failed(error) {
   return note("That didn't work", message(error), h("button", { class: "primary", onclick: () => current() }, "Try again"));
 }
 
-function card(item, extra) {
+function card(item, extra, rank) {
   const m = find(item);
-  return h("button", { class: "card", onclick: () => show(item) },
-    cover(m) || h("span", { class: "blank" }),
+  return h("button", { class: "card", style: colour(m), onclick: () => show(item) },
+    h("span", { class: "poster" }, cover(m),
+      rank && h("span", { class: "rank" }, rank),
+      score(m) && h("span", { class: "score" }, score(m))),
     h("b", {}, nameOf(item)),
     extra && h("small", {}, extra));
 }
 
-function hero(item) {
+// Shows as cards, some at a time, because their covers are looked up 50 to a request.
+async function cards(items, extra = () => null) {
+  const grid = h("div", { class: "grid" });
+  const more = h("button", { class: "soft more", onclick: async () => { more.disabled = true; await add(); more.disabled = false; } }, "Show more");
+  const add = async () => {
+    const next = items.slice(grid.childElementCount, grid.childElementCount + 50);
+    await tryDetails(next);
+    grid.append(...next.map((i) => card(i, extra(i))));
+    more.hidden = grid.childElementCount >= items.length;
+  };
+  await add();
+  return [grid, more];
+}
+
+// The app's own watchlist
+
+let kept = []; // the shows on it
+const isKept = (item) => {
   const m = find(item);
-  if (!m?.bannerImage) return null;
-  return h("section", { class: "hero", style: background(m.bannerImage) },
-    h("h1", {}, nameOf(item)),
-    h("button", { class: "primary", onclick: () => show(item) }, icon(PLAY), "Watch"));
+  const [a, b] = [m?.id || item.anilist, m?.idMal || item.mal];
+  return kept.some((k) => (a && k.anilist === a) || (b && k.mal === b));
+};
+
+function keepButton(item) {
+  const button = h("button", { class: "keep", onclick: async () => {
+    const m = find(item);
+    button.disabled = true;
+    try {
+      kept = await api.keep({ anilist: m?.id || item.anilist, mal: m?.idMal || item.mal, title: item.title }, !isKept(item));
+    } finally {
+      button.disabled = false;
+    }
+    draw();
+  } });
+  const draw = () => {
+    button.textContent = isKept(item) ? "✓ On my list" : "+ My list";
+    button.setAttribute("aria-pressed", isKept(item));
+  };
+  draw();
+  return button;
+}
+
+function connectForm() {
+  const name = h("input", { placeholder: "Your username", "aria-label": "MyAnimeList username", autocomplete: "off", spellcheck: "false", required: true });
+  const go = h("button", { class: "primary" }, "Connect");
+  const status = h("small", { role: "status" }, "No password needed. Your list has to be public.");
+  return h("form", { class: "need", onsubmit: async (event) => {
+    event.preventDefault();
+    go.disabled = true;
+    status.textContent = "Looking for your list…";
+    try {
+      drawSettings(await api.connect_mal(name.value));
+      open_("mal");
+    } catch (error) {
+      status.textContent = message(error);
+      go.disabled = false;
+    }
+  } }, h("div", {}, h("b", {}, "Bring in your MyAnimeList"), status), name, go);
+}
+
+const STATUS = [[1, "Watching"], [6, "Plan to watch"], [3, "On hold"], [2, "Completed"], [4, "Dropped"]]; // MyAnimeList's numbers
+let malStatus = 1;
+
+async function drawMal(mine) {
+  const tabs = h("div", { class: "statuses", role: "group", "aria-label": "Status" }, STATUS.map(([id, name]) =>
+    h("button", { "aria-pressed": String(id === malStatus), onclick: () => { malStatus = id; open_("mal"); } }, name)));
+  const top = [heading(`${settings.mal}’s list`, "マイリスト"), tabs];
+  main.replaceChildren(...top, loading("Asking MyAnimeList…"));
+  const items = await api.mal_list(malStatus);
+  if (mine !== view) return;
+  const found = items.length
+    ? await cards(items, (i) => (i.seen ? `Episode ${i.seen}${i.of ? ` of ${i.of}` : ""}` : i.of ? `${i.of} episode${i.of > 1 ? "s" : ""}` : null))
+    : [note("Nothing here", `No shows under “${STATUS.find(([id]) => id === malStatus)[1]}”.`)];
+  if (mine === view) main.replaceChildren(...top, ...found);
+}
+
+// Changes by itself: the ring around the current dot is a CSS animation, and its end brings the next show. So
+// everything that pauses the animation (style.css: pointer, keyboard, the button) pauses the banner.
+function banner(items) {
+  const shown = items.map((item, n) => ({ item, m: find(item), rank: n + 1 })).filter(({ m }) => m?.bannerImage).slice(0, 8);
+  if (!shown.length) return [];
+  let at = 0;
+  const slides = shown.map(({ item, m, rank }) => h("article", { class: "slide", style: colour(m) },
+    h("div", { class: "art" }),
+    h("div", { class: "pitch" },
+      h("span", { class: "sticker" }, `No. ${rank}`), chips(m),
+      h("h1", {}, nameOf(item)), h("p", {}, plain(m.description)),
+      h("div", { class: "row" }, h("button", { class: "primary", onclick: () => show(item) }, icon(PLAY), "Watch"), keepButton(item))),
+    h("div", { class: "tilted", "aria-hidden": "true" }, cover(m))));
+  const dots = shown.map(({ item }, n) => h("button", { class: "dot", "aria-label": `Show ${nameOf(item)}`, onclick: () => go(n), onanimationend: () => go(n + 1) }));
+  const art = (n) => { slides[n].querySelector(".art").style = background(shown[n].m.bannerImage); };
+  const go = (n) => {
+    at = n % shown.length;
+    slides.forEach((slide, i) => { slide.classList.toggle("on", i === at); slide.inert = i !== at; });
+    dots.forEach((dot, i) => (i === at ? dot.setAttribute("aria-current", "true") : dot.removeAttribute("aria-current")));
+    art(at);
+    art((at + 1) % shown.length); // so that it has loaded when its turn comes
+  };
+  const pause = h("button", { class: "pause", "aria-label": "Pause the banner", "aria-pressed": "false", onclick: () => {
+    const paused = hero.classList.toggle("paused");
+    pause.setAttribute("aria-pressed", paused);
+    pause.replaceChildren(icon(paused ? PLAY : PAUSE));
+  } }, icon(PAUSE));
+  const hero = h("section", { class: "hero", "aria-label": "Top shows" }, slides, shown.length > 1 && h("div", { class: "dots" }, dots, pause));
+  new IntersectionObserver(([seen]) => hero.classList.toggle("away", !seen.isIntersecting)).observe(hero);
+  go(0);
+  const names = () => h("span", {}, items.slice(0, 20).map((i) => [h("b", {}, nameOf(i)), " ✦ "]).flat());
+  return [hero, h("div", { class: "ticker", "aria-hidden": "true" }, h("div", {}, names(), names()))];
 }
 
 async function open_(name) {
   const mine = page(name, () => open_(name));
   try {
-    if (name === "history") {
-      const items = await api.history();
+    if (name === "mal") return await drawMal(mine);
+    if (name === "history" || name === "list") {
+      const mineToo = name === "list";
+      const items = mineToo ? (kept = await api.watchlist()) : await api.history();
       if (items.some((i) => !find(i))) main.replaceChildren(loading("Loading…"));
-      await tryDetails(items);
+      const found = items.length
+        ? await cards(items, (i) => i.episode && `Episode ${i.episode}`)
+        : [note("Nothing here yet", mineToo ? "Press “+ My list” on a show to keep it here." : "Shows you watch or download appear here.")];
       if (mine !== view) return;
-      if (!items.length) return main.replaceChildren(note("Nothing here yet", "Shows you watch or download appear here."));
-      return main.replaceChildren(h("h1", {}, "Continue watching"),
-        h("div", { class: "grid" }, items.map((i) => card(i, `Episode ${i.episode}`))));
+      return main.replaceChildren(...[mineToo ? heading("My list", "お気に入り") : heading("Continue watching", "続き"),
+        mineToo && !settings.mal && connectForm(), ...found].filter(Boolean));
     }
     if (charts[name]) return drawChart(name);
-    const kept = await api.cached(`chart-${name}`);
+    const old = await api.cached(`chart-${name}`);
     if (mine !== view) return;
-    if (kept) {
-      charts[name] = kept;
-      await tryDetails(kept);
+    if (old) {
+      charts[name] = old;
+      await tryDetails(old);
       if (mine !== view) return;
       drawChart(name);
     } else main.replaceChildren(loading("Loading…"));
     // The remembered ranking is on screen at once; today's replaces it unless someone is already scrolling.
-    const rows = await api.chart(name, 0).catch((error) => { if (!kept) throw error; });
-    if (!rows || JSON.stringify(rows) === JSON.stringify(kept)) return;
+    const rows = await api.chart(name, 0).catch((error) => { if (!old) throw error; });
+    if (!rows || JSON.stringify(rows) === JSON.stringify(old)) return;
     await tryDetails(rows);
     api.remember(`chart-${name}`, rows);
-    if (kept && (mine !== view || main.scrollTop || kept.length > rows.length)) return;
+    if (old && (mine !== view || main.scrollTop || old.length > rows.length)) return;
     charts[name] = rows;
     if (mine === view) drawChart(name);
   } catch (error) {
@@ -151,21 +264,21 @@ async function open_(name) {
 
 function drawChart(name) {
   const chart = charts[name];
-  const grid = h("div", { class: "grid" }, chart.map((i) => card(i)));
+  const grid = h("div", { class: "grid" }, chart.map((i, n) => card(i, null, n + 1)));
   const more = h("button", { class: "soft more", onclick: async () => {
     more.disabled = true;
     try {
       const rows = await api.chart(name, chart.length);
       await tryDetails(rows);
+      grid.append(...rows.map((i, n) => card(i, null, chart.length + n + 1)));
       chart.push(...rows);
-      grid.append(...rows.map((i) => card(i)));
       more.textContent = "Show more";
     } catch (error) {
       more.textContent = `${message(error)}. Try again`;
     }
     more.disabled = false;
   } }, "Show more");
-  main.replaceChildren(...[hero(chart[0]), needs, h("h1", {}, titles[name]), grid, more].filter(Boolean));
+  main.replaceChildren(...banner(chart), needs, heading(...titles[name]), grid, more);
 }
 
 async function search(query) {
@@ -175,7 +288,7 @@ async function search(query) {
     const items = await api.search(query);
     await tryDetails(items);
     if (mine !== view) return;
-    main.replaceChildren(h("h1", {}, `Results for “${query}”`),
+    main.replaceChildren(heading(`Results for “${query}”`, "検索"),
       h("div", { class: "grid" }, items.map((i) => card(i))));
   } catch (error) {
     if (mine !== view) return;
@@ -247,22 +360,24 @@ async function show(item) {
   if (!find(item)) await tryDetails([item]);
   const m = find(item);
   const id = m?.id || item.anilist;
-  const seen = (await history).find((i) => i.anilist === id)?.episode;
+  // What was watched here counts first, then what MyAnimeList says.
+  const seen = (await history).find((i) => i.anilist === id)?.episode || (item.seen && String(item.seen));
   const kept = id ? await api.cached(`show-${id}`) : null;
   if (mine !== view) return;
 
   const watch = h("button", { class: "primary", disabled: true }, icon(PLAY), "Watch");
   const list = h("div", { class: "fill" }, loading("Looking for episodes…"));
   const season = h("div", { class: "season", hidden: true });
-  const facts = [m?.seasonYear, m?.format?.replace("_", " "), m?.averageScore && "★ " + (m.averageScore / 10).toFixed(1)];
+  const facts = [m?.seasonYear, m?.format?.replace("_", " "), score(m)];
   main.replaceChildren(
     h("div", { class: "backdrop", style: background(m?.bannerImage || m?.coverImage.extraLarge) }),
-    h("div", { class: "show" },
+    h("div", { class: "show", style: colour(m) },
       h("div", { class: "about" },
         h("button", { class: "soft", onclick: () => back() }, "‹ Back"),
-        h("h1", {}, nameOf(item)),
+        h("div", { class: "tilted", "aria-hidden": "true" }, cover(m)),
+        chips(m), h("h1", {}, nameOf(item)),
         h("small", {}, facts.filter(Boolean).join(" · ")),
-        watch, h("p", {}, plain(m?.description))),
+        h("div", { class: "row" }, watch, keepButton(item)), h("p", {}, plain(m?.description))),
       h("div", { class: "episodes" }, season, list)));
   main.focus();
 
@@ -292,6 +407,7 @@ async function show(item) {
 
 function drawEpisodes(watch, list, { name, episodes: eps, info }, seen, live) {
   const go = (first, last, download) => start(live, name, first, last, download);
+  if (!eps.includes(seen)) seen = null; // MyAnimeList may count differently
   const next = seen ? eps[eps.indexOf(seen) + 1] || seen : eps[0];
   watch.disabled = false;
   watch.lastChild.textContent = seen ? `Continue with episode ${next}` : `Watch episode ${next}`;
@@ -426,6 +542,9 @@ function drawSettings(s) {
   $("#quality").value = s.quality;
   $("#dub").checked = s.dub;
   $("#folder").textContent = s.folder;
+  $("#mal").textContent = s.mal || "Not connected";
+  $("#connect").textContent = s.mal ? "Disconnect" : "Connect…";
+  $("nav [data-view=mal]").hidden = !s.mal;
 }
 
 function toggleSettings(open) {
@@ -449,15 +568,24 @@ async function init() {
     if (!$("#settings").hidden) { toggleSettings(false); $("#gear").focus(); }
     else if (main.querySelector(".show")) back();
   });
+  // Nothing moves while another window, such as the video player, is in use.
+  for (const type of ["blur", "focus"]) window.addEventListener(type, () => document.body.classList.toggle("asleep", type === "blur"));
   $("#quality").onchange = (e) => api.save({ quality: e.target.value });
   $("#dub").onchange = (e) => api.save({ dub: e.target.checked });
   $("#player").onchange = async (e) => { drawSettings(await api.save({ player: e.target.value })); drawTools(); };
   $("#pick").onclick = async () => drawSettings(await api.pick_folder());
   $("#get").onclick = getSoia;
+  $("#connect").onclick = async () => {
+    toggleSettings(false);
+    if (settings.mal) drawSettings(await api.save({ mal: "" }));
+    await open_("list");
+    $("#main form input")?.focus();
+  };
   $("#update").onclick = async () => { toggleSettings(false); await api.update(); poll(); };
-  const [saved, known] = await Promise.all([api.settings(), api.cached("details")]);
+  const [saved, known, list] = await Promise.all([api.settings(), api.cached("details"), api.watchlist()]);
+  kept = list;
   drawSettings(saved);
-  for (const m of known || []) if (Date.now() - m.time < 7 * DAY) learn(m);
+  for (const m of known || []) if (m.genres && Date.now() - m.time < 7 * DAY) learn(m); // 3.1 kept no genres
   open_("popular");
   await drawTools();
   poll();

@@ -26,7 +26,7 @@ WINDOWS = sys.platform == "win32"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
 HERE = Path(__file__).resolve().parent
 DATA = Path.home() / ".local/share/ani-cli-gui"
-DEFAULTS = {"quality": "best", "dub": False, "player": "soia-mpv", "folder": str(Path.home() / "Downloads")}
+DEFAULTS = {"quality": "best", "dub": False, "player": "soia-mpv", "mal": "", "folder": str(Path.home() / "Downloads")}
 MAL_CHARTS = {"popular": "bypopularity", "airing": "airing"}
 MAL_ROW = re.compile(r'id="#area(\d+)"[^>]*class="hoverinfo_trigger">([^<]+)</a></h3>')
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -275,6 +275,7 @@ class Api:
         self._ids = itertools.count(1)
         self._relay = soia.Relay()
         self._update, self._relaunch = None, False
+        self._list_lock = threading.Lock()
         self._ending, self._ended = threading.Lock(), False
         self._tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
         for name, body in SHIMS.items():
@@ -308,6 +309,48 @@ class Api:
 
     def history(self):
         return read_history(history_file())
+
+    def watchlist(self):
+        try:
+            return json.loads((DATA / "watchlist.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+
+    def keep(self, show, wanted):
+        """Put a show on the app's own watchlist, or take it off. Returns the new list."""
+        show = {"anilist": int(show.get("anilist") or 0), "mal": int(show.get("mal") or 0), "title": str(show["title"])}
+        with self._list_lock:
+            same = lambda s: any(show[key] and show[key] == s[key] for key in ("anilist", "mal"))
+            shows = [show] * bool(wanted) + [s for s in self.watchlist() if not same(s)]
+            new = DATA / "watchlist.new"
+            new.write_text(json.dumps(shows), encoding="utf-8")
+            new.replace(DATA / "watchlist.json")  # never half written
+        return shows
+
+    def connect_mal(self, name):
+        """Remember whose MyAnimeList list to show, given as a name or a link to the profile."""
+        found = re.fullmatch(r"(?:.*myanimelist\.net/(?:profile|animelist)/)?([\w-]{2,16})/?", name.strip(), re.A)
+        if not found:
+            raise RuntimeError("That is not a MyAnimeList username")
+        self.mal_list(1, found[1])
+        return self.save({"mal": found[1]})
+
+    def mal_list(self, status, user=None):
+        """Everything with this status on a public MyAnimeList list, last changed first."""
+        user, rows, page = user or self.settings()["mal"], [], None
+        while page is None or len(page) == 300:  # a full page, so there may be more
+            try:
+                page = json.loads(fetch(f"https://myanimelist.net/animelist/{user}/load.json?status={int(status)}&offset={len(rows)}&order=5"))
+            except RuntimeError as error:
+                if re.search(r"error: 40[0-4]", str(error)):
+                    raise RuntimeError(f"MyAnimeList shows no public list for “{user}”. Check the name, and that the list is public") from None
+                raise
+            # MyAnimeList sends a title such as "86" as a number.
+            rows += [
+                {"mal": r["anime_id"], "title": str(r["anime_title"]), "seen": r["num_watched_episodes"], "of": r["anime_num_episodes"]}
+                for r in page
+            ]
+        return rows
 
     def search(self, query):
         return self._list(query)[0]

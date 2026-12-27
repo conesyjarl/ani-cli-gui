@@ -4,7 +4,8 @@ A desktop app for [ani-cli](https://github.com/pystardust/ani-cli) on Windows an
 It runs the real ani-cli script behind a graphical interface, so history is shared with the command line version.
 The app only takes over the slow part, asking the video servers, and asks them all at once.
 
-- Popular and airing shows from MyAnimeList
+- Popular and airing shows from MyAnimeList, with a banner that changes by itself
+- A watchlist, and a tab with your MyAnimeList list
 - Covers, scores and descriptions from AniList; episode names and pictures from ani.zip
 - All seasons of a show in one menu
 - Continue watching, episode ranges, downloads, quality and dub
@@ -39,6 +40,9 @@ On macOS, allow the first start under System Settings > Privacy & Security.
 ## Use
 
 - Click a show, then an episode. The arrow beside an episode downloads it; **Several…** takes a range.
+- **+ My list** keeps a show on the app's own watchlist, stored in `~/.local/share/ani-cli-gui/watchlist.json`.
+- To add your MyAnimeList, enter your username under **My list**. The list has to be public. The app only reads it:
+  what you watch or keep here does not change it.
 - Quality, dub, download folder, player and updates for Soia and the video search are behind the button at the top right.
 - If Soia stays on "Loading", press **Replay**: its sound sometimes fails to start.
 - When videos stop loading, update the video search first: the site changes often and ani-cli follows it.

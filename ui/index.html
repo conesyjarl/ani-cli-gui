@@ -11,8 +11,10 @@
   <header class="pywebview-drag-region">
     <button id="home" aria-label="ani-cli, go to Popular"><img src="logo.svg" alt="" draggable="false"></button>
     <nav class="glass" aria-label="Sections">
+      <button data-view="mal" hidden>MyAnimeList</button>
       <button data-view="popular">Popular</button>
       <button data-view="airing">Airing</button>
+      <button data-view="list">My list</button>
       <button data-view="history">Continue</button>
     </nav>
     <form id="search" class="glass" role="search">
@@ -27,6 +29,7 @@
     <label>Quality <select id="quality"><option value="best">Best</option><option value="1080">1080p</option><option value="720">720p</option><option value="480">480p</option><option value="360">360p</option><option value="worst">Smallest</option></select></label>
     <label>Dubbed <input id="dub" type="checkbox" role="switch"></label>
     <div><span>Downloads<output id="folder"></output></span><button id="pick" class="soft">Change…</button></div>
+    <div><span>MyAnimeList<output id="mal"></output></span><button id="connect" class="soft">Connect…</button></div>
     <label>Player <select id="player"></select></label>
     <div id="soia"><span>Soia<output>Free video player</output></span><button id="get" class="soft">Update</button></div>
     <div><span>Video search<output>Update it if videos stop loading</output></span><button id="update" class="soft">Update</button></div>

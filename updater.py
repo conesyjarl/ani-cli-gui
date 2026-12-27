@@ -8,7 +8,7 @@ from pathlib import Path
 
 import github
 
-VERSION = "3.1"
+VERSION = "3.2"
 REPO = "conesyjarl/ani-cli-gui"
 WINDOWS = sys.platform == "win32"
 # Waits for the app to end, then swaps the whole bundle; if that fails, the old one goes back.
