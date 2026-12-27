@@ -384,13 +384,20 @@ def check_window(window, tmp):
     awake = lambda check: js("document.body.classList.remove('asleep')") or check()  # another window may be in front
     wait(lambda: js("document.querySelectorAll('.slide').length") == 2, "the banner")
     assert on() == "Part 1"
-    wait(lambda: awake(lambda: on() == "Part 3"), "the second banner")
-    wait(lambda: awake(lambda: on() == "Part 1"), "the first banner again")
-    js("document.querySelector('.pause').click()")
+    if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):  # so on GitHub's machines
+        print("Reduced motion: the banner has to stand still")
+        assert js("getComputedStyle(document.querySelector('.pause')).display") == "none"
+    else:
+        wait(lambda: awake(lambda: on() == "Part 3"), "the second banner")
+        wait(lambda: awake(lambda: on() == "Part 1"), "the first banner again")
+        js("document.querySelector('.pause').click()")
     before = on()
     time.sleep(1.2)
     awake(lambda: None)
-    assert on() == before, "the banner went on after Pause"
+    assert on() == before, "the banner did not stand still"
+    js("document.querySelector('.dot:not([aria-current])').click()")
+    wait(lambda: on() != before, "the banner of the dot")
+    before = on()
 
     js("document.querySelector('.slide.on .keep').click()")
     wait(lambda: "✓" in text(".slide.on .keep"), "the show to be kept")
