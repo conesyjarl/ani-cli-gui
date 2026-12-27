@@ -208,7 +208,6 @@ select { height: 34px; padding: 0 10px; border: 0; border-radius: var(--torn); b
 .mac nav { padding: 3px; border-radius: 18px; }
 .mac nav button { height: 30px; padding: 0 12px; border-radius: 15px; }
 .mac nav button[aria-current] { rotate: 0deg; box-shadow: none; }
-.mac #gear { color: inherit; }
 .mac #search, .mac #gear { height: 36px; }
 .mac #search { border-radius: 18px; }
 .mac #gear { width: 36px; }
