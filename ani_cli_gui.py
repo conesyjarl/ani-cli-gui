@@ -1,5 +1,8 @@
-"""Graphical front end for ani-cli: runs the real script and answers its fzf menus from a window."""
+"""A desktop window for ani-cli: runs the real script and answers its menus from an HTML interface."""
 
+import html
+import itertools
+import json
 import os
 import queue
 import re
@@ -8,15 +11,17 @@ import subprocess
 import sys
 import tempfile
 import threading
-import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+
+import webview
 
 WINDOWS = sys.platform == "win32"
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if WINDOWS else 0
-BUNDLED = Path(__file__).resolve().with_name("ani-cli")
-# A private copy, because "ani-cli -U" patches the script in place.
-SCRIPT = Path.home() / ".local/share/ani-cli-gui/ani-cli"
+HERE = Path(__file__).resolve().parent
+DATA = Path.home() / ".local/share/ani-cli-gui"
+DEFAULTS = {"quality": "best", "dub": False, "folder": str(Path.home() / "Downloads")}
+MAL_CHARTS = {"popular": "bypopularity", "airing": "airing", "top": ""}
+MAL_ROW = re.compile(r'id="#area(\d+)"[^>]*class="hoverinfo_trigger">([^<]+)</a></h3>')
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # Apps started from Finder or Explorer do not see everything a terminal does.
@@ -31,28 +36,33 @@ else:
         "/opt/homebrew/bin",
         "/opt/local/bin",
         "/usr/local/bin",
+        "/Applications/IINA.app/Contents/MacOS",
         "/Applications/mpv.app/Contents/MacOS",
         "/Applications/VLC.app/Contents/MacOS",
     ]
 
-# shortcut: ani-cli prefers rofi/dmenu over fzf without a terminal, add shims if someone has those installed
-FZF_SHIM = r"""#!/bin/sh
-# Stands in for fzf: sends the menu to the GUI on stderr and reads the choice from fd 3.
-multi=0
+SHIMS = {
+    # Stands in for fzf: sends the menu to us on stderr and reads the choice from fd 3.
+    # shortcut: ani-cli prefers rofi/dmenu over fzf without a terminal, add shims if someone has those installed
+    "fzf": r"""#!/bin/sh
 while [ $# -gt 0 ]; do
-    case "$1" in
-        --prompt) prompt=$2; shift ;;
-        -m) multi=1 ;;
-    esac
+    [ "$1" = --prompt ] && prompt=$2
     shift
 done
-{ printf '@@MENU %s %s\n' "$multi" "$prompt"; cat; printf '\n@@END\n'; } >&2
-IFS= read -r reply <&3 && [ -n "$reply" ] && printf '%s\n' "$reply" | tr '\t' '\n'
-"""
+{ printf '@@MENU %s\n' "$prompt"; cat; printf '\n@@END\n'; } >&2
+IFS= read -r reply <&3 && [ -n "$reply" ] && printf '%s\n' "$reply"
+""",
+    # ani-cli numbers its search results with nl; this is the only place their AniList and MAL ids show up.
+    "nl": r"""#!/bin/sh
+list=$(cat)
+printf '@@LIST\n%s\n@@END\n' "$list" >&2
+printf '%s\n' "$list" | /usr/bin/nl "$@"
+""",
+}
 
 # The query travels in the environment because Git Bash would expand wildcards in an argument.
 LAUNCH = (
-    'exec 3<&0 </dev/null; echo "@@PID $$"; PATH="$PWD:$PATH"; '
+    'exec 3<&0 </dev/null; echo "@@PID $$"; PATH="$ANI_GUI_SHIMS:$PATH"; '
     'exec sh "$ANI_GUI_SCRIPT" "$@" "$ANI_GUI_QUERY"'
 )
 
@@ -71,32 +81,62 @@ def find_bash():
     return next((str(r / "bin/bash.exe") for r in roots if (r / "bin/bash.exe").is_file()), None)
 
 
-class Session:
-    """One ani-cli run. Puts (session, kind, data) on the queue: menu, output or exit."""
+def tool_path():
+    return os.pathsep.join([os.environ.get("PATH", ""), *EXTRA_PATHS])
 
-    def __init__(self, bash, workdir, events, args, query="", download_dir=""):
-        self.bash, self.events, self.pid = bash, events, None
-        path = os.pathsep.join([os.environ.get("PATH", ""), *EXTRA_PATHS])
-        env = os.environ | {
-            "PATH": path,
-            "TERM": "dumb",
-            "ANI_CLI_MENU": "fzf",
-            "ANI_CLI_DOWNLOAD_DIR": Path(download_dir).as_posix(),
-            "ANI_GUI_SCRIPT": SCRIPT.as_posix(),
-            "ANI_GUI_QUERY": query.lstrip("- "),  # "-D" would be an option, and erase the history
-        }
-        # On Windows ani-cli only looks for mpv; on macOS it already falls back to VLC itself.
-        if (
-            WINDOWS
-            and "ANI_CLI_PLAYER" not in env
-            and not shutil.which("mpv.exe", path=path)
-            and shutil.which("vlc.exe", path=path)
-        ):
-            args = ["-v", *args]  # first, so that -d still wins
+
+def find_player():
+    if os.environ.get("ANI_CLI_PLAYER"):
+        return os.environ["ANI_CLI_PLAYER"]
+    names = ("mpv.exe", "vlc.exe") if WINDOWS else ("iina-cli", "mpv", "vlc")
+    return next((n for n in names if shutil.which(n, path=tool_path())), None)
+
+
+def fetch(url):
+    # curl ships with both systems and, unlike a packaged Python on macOS, knows the certificate authorities.
+    done = subprocess.run(["curl", "-fsSL", "-m", "20", url], capture_output=True, creationflags=NO_WINDOW)
+    if done.returncode:
+        raise RuntimeError(done.stderr.decode(errors="replace").strip() or "Could not reach MyAnimeList")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def history_file():
+    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    return Path(os.environ.get("ANI_CLI_HIST_DIR") or Path(state, "ani-cli"), "ani-hsts")
+
+
+def read_history(path):
+    """Newest first: [{episode, anilist, title}]"""
+    if not path.exists():
+        return []
+    rows = [line.split("\t") for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+    return [
+        {"episode": r[0], "anilist": int(m[1]), "title": r[2]}
+        for r in reversed(rows)
+        if len(r) >= 3 and (m := re.match(r"(?:al:)?(\d+)(?::|$)", r[1]))  # skips ids from ani-cli 4
+    ]
+
+
+class Session:
+    """One ani-cli run. Iterating gives (kind, data): list, menu, output and finally exit."""
+
+    def __init__(self, workdir, args, query="", **env):
+        self.bash, self.pid, self.events = find_bash(), None, queue.Queue()
+        if not self.bash:
+            raise RuntimeError("Git for Windows is not installed")
         self.proc = subprocess.Popen(
-            [bash, "-c", LAUNCH, "ani-cli", *args],
+            [self.bash, "-c", LAUNCH, "ani-cli", *args],
             cwd=workdir,
-            env=env,
+            env=os.environ
+            | {
+                "PATH": tool_path(),
+                "TERM": "dumb",
+                "ANI_CLI_MENU": "fzf",
+                "ANI_GUI_SHIMS": self._sh_path(workdir),
+                "ANI_GUI_SCRIPT": (DATA / "ani-cli").as_posix(),
+                "ANI_GUI_QUERY": query.lstrip("- "),  # "-D" would be an option, and erase the history
+            }
+            | env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -107,32 +147,46 @@ class Session:
         )
         threading.Thread(target=self._read, daemon=True).start()
 
+    @staticmethod
+    def _sh_path(path):
+        path = Path(path).as_posix()
+        return f"/{path[0]}{path[2:]}" if WINDOWS else path  # C:/x would split PATH at the colon
+
     def _read(self):
-        menu = None
+        block = None
         for line in self.proc.stdout:
             line = ANSI.sub("", line).rstrip("\n")
             if line.startswith("@@PID "):
                 self.pid = line[6:]
+            elif line == "@@LIST":
+                block = ("list", None, [])
             elif line.startswith("@@MENU "):
-                _, multi, prompt = line.split(" ", 2)
-                menu = (prompt, multi == "1", [])
-            elif line == "@@END" and menu:
-                self.events.put((self, "menu", menu))
-                menu = None
+                block = ("menu", line[7:], [])
+            elif line == "@@END" and block:
+                kind, prompt, lines = block
+                self.events.put((kind, (prompt, lines) if kind == "menu" else lines))
+                block = None
             elif line.strip():
-                if menu:
-                    menu[2].append(line)
+                if block:
+                    block[2].append(line)
                 else:
-                    self.events.put((self, "output", line.strip()))
-        self.events.put((self, "exit", self.proc.wait()))
+                    self.events.put(("output", line.strip()))
+        self.events.put(("exit", self.proc.wait()))
 
-    def reply(self, choices):
+    def __iter__(self):
+        while True:
+            event = self.events.get()
+            yield event
+            if event[0] == "exit":
+                return
+
+    def reply(self, choice):
         # Bytes, because text mode would send \r\n on Windows.
         try:
-            self.proc.stdin.buffer.write(("\t".join(choices) + "\n").encode())
+            self.proc.stdin.buffer.write((choice + "\n").encode())
             self.proc.stdin.buffer.flush()
-        except OSError:
-            pass  # ani-cli is gone; the exit event reports why
+        except (OSError, ValueError):
+            pass  # ani-cli is gone; its exit event reports why
 
     def close(self):
         """End ani-cli at its current menu and leave a running player alone."""
@@ -143,209 +197,194 @@ class Session:
 
     def kill(self):
         """End ani-cli and everything it started."""
-        if self.pid:
+        if self.pid and self.proc.poll() is None:
             subprocess.run([self.bash, "-c", 'kill -- -"$0"', self.pid], creationflags=NO_WINDOW)
         self.close()
 
 
-class App:
-    def __init__(self, root, bash):
-        self.root, self.bash = root, bash
-        self.events = queue.Queue()
-        self.session = None
-        self.busy = False
-        self.options = []
-        self.last_output = ""
-        self.tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
-        shim = Path(self.tmp.name, "fzf")
-        shim.write_text(FZF_SHIM, encoding="utf-8", newline="\n")
-        shim.chmod(0o755)
-        if not SCRIPT.exists():
-            SCRIPT.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(BUNDLED, SCRIPT)
+class Api:
+    """Everything the page can call. Each call runs in its own thread."""
 
-        self.query = tk.StringVar()
-        self.quality = tk.StringVar(value="best")
-        self.dub = tk.BooleanVar()
-        self.download = tk.BooleanVar()
-        self.folder = tk.StringVar(value=str(Path.home() / "Downloads"))
-        self.prompt = tk.StringVar(value="Search for an anime to begin")
-        self.status = tk.StringVar(value="Ready")
-        self._build()
-        self._set_busy(False)
-        root.protocol("WM_DELETE_WINDOW", self.quit)
-        self.poll()
+    # Names start with "_" because pywebview exposes every public attribute to the page.
+    def __init__(self):
+        self._window = None
+        self._jobs = {}
+        self._ids = itertools.count(1)
+        self._tmp = tempfile.TemporaryDirectory(prefix="ani-cli-gui-", ignore_cleanup_errors=True)
+        for name, body in SHIMS.items():
+            shim = Path(self._tmp.name, name)
+            shim.write_text(body, encoding="utf-8", newline="\n")
+            shim.chmod(0o755)
+        # A private copy, because "ani-cli -U" patches the script in place.
+        if not (DATA / "ani-cli").exists():
+            DATA.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE / "ani-cli", DATA / "ani-cli")
 
-    def _build(self):
-        self.root.title("ani-cli")
-        self.root.geometry("760x560")
-        self.root.minsize(620, 380)
-        main = ttk.Frame(self.root, padding=12)
-        main.pack(fill="both", expand=True)
-        main.columnconfigure(0, weight=1)
-        main.rowconfigure(3, weight=1)
+    # Browsing
 
-        top = ttk.Frame(main)
-        top.grid(sticky="ew")
-        top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="Anime:").grid(row=0, column=0, padx=(0, 6))
-        self.entry = ttk.Entry(top, textvariable=self.query)
-        self.entry.grid(row=0, column=1, sticky="ew")
-        self.entry.bind("<Return>", lambda _: self.search())
-        self.entry.focus()
-        search = ttk.Button(top, text="Search", command=self.search)
-        search.grid(row=0, column=2, padx=6)
-        resume = ttk.Button(top, text="Continue watching", command=lambda: self.start(["-c"]))
-        resume.grid(row=0, column=3)
+    def missing(self):
+        return {"windows": WINDOWS, "git": not find_bash(), "player": not find_player()}
 
-        opts = ttk.Frame(main)
-        opts.grid(sticky="ew", pady=10)
-        opts.columnconfigure(4, weight=1)
-        ttk.Label(opts, text="Quality:").grid(row=0, column=0, padx=(0, 6))
-        ttk.Combobox(
-            opts,
-            textvariable=self.quality,
-            state="readonly",
-            width=7,
-            values=("best", "1080", "720", "480", "360", "worst"),
-        ).grid(row=0, column=1)
-        ttk.Checkbutton(opts, text="Dub", variable=self.dub).grid(row=0, column=2, padx=12)
-        ttk.Checkbutton(opts, text="Download to:", variable=self.download).grid(row=0, column=3)
-        ttk.Entry(opts, textvariable=self.folder, state="readonly").grid(row=0, column=4, sticky="ew", padx=6)
-        ttk.Button(opts, text="Folder…", command=self.pick_folder).grid(row=0, column=5)
+    def chart(self, name, offset):
+        page = fetch(f"https://myanimelist.net/topanime.php?type={MAL_CHARTS[name]}&limit={int(offset)}")
+        rows = [{"mal": int(i), "title": html.unescape(t)} for i, t in MAL_ROW.findall(page)]
+        if not rows and not offset:
+            raise RuntimeError("MyAnimeList sent a page without a ranking")
+        return rows
 
-        ttk.Label(main, textvariable=self.prompt).grid(sticky="w", pady=(0, 4))
+    def history(self):
+        return read_history(history_file())
 
-        middle = ttk.Frame(main)
-        middle.grid(sticky="nsew")
-        middle.columnconfigure(0, weight=1)
-        middle.rowconfigure(0, weight=1)
-        self.list = tk.Listbox(middle, activestyle="dotbox", exportselection=False, font="TkTextFont")
-        self.list.grid(sticky="nsew")
-        bar = ttk.Scrollbar(middle, command=self.list.yview)
-        bar.grid(row=0, column=1, sticky="ns")
-        self.list.configure(yscrollcommand=bar.set)
-        self.list.bind("<Return>", lambda _: self.choose())
-        self.list.bind("<Double-Button-1>", lambda _: self.choose())
+    def search(self, query):
+        return self._list(query)[0]
 
-        bottom = ttk.Frame(main)
-        bottom.grid(sticky="ew", pady=(10, 0))
-        bottom.columnconfigure(0, weight=1)
-        status = ttk.Label(bottom, textvariable=self.status, wraplength=380)
-        status.grid(row=0, column=0, sticky="ew")
-        update = ttk.Button(bottom, text="Update ani-cli", command=lambda: self.start(["-U"]))
-        update.grid(row=0, column=1, padx=6)
-        self.stop_button = ttk.Button(bottom, text="Stop", command=self.stop)
-        self.stop_button.grid(row=0, column=2)
-        self.select_button = ttk.Button(bottom, text="Select", command=self.choose)
-        self.select_button.grid(row=0, column=3, padx=(6, 0))
-        self.start_buttons = (search, resume, update)
+    def show(self, titles, anilist, mal):
+        """Find a show by id under any of its titles; the result says how to ask ani-cli for it."""
+        error = RuntimeError("ani-cli's source does not have this show")
+        for title in dict.fromkeys(t for t in titles if t):
+            try:
+                items, index, episodes = self._list(title, anilist, mal)
+            except RuntimeError as e:
+                error = e
+                continue
+            if episodes:
+                return {"query": title, "index": index, "name": items[index - 1]["title"], "episodes": episodes}
+        raise error
 
-    def _set_busy(self, busy):
-        self.busy = busy
-        for button in self.start_buttons:
-            button["state"] = "disabled" if busy else "normal"
-        self.stop_button["state"] = "normal" if busy else "disabled"
-        self.select_button["state"] = "normal" if self.options and not busy else "disabled"
+    def _list(self, query, anilist=None, mal=None):
+        """Run ani-cli as far as its menus. Returns (shows, index of the wanted one, its episodes)."""
+        items, index, last = [], None, ""
+        with tempfile.TemporaryDirectory(dir=self._tmp.name, ignore_cleanup_errors=True) as hist:
+            # The debug player only prints links, so a film with a single episode does not start playing.
+            env = {"ANI_CLI_PLAYER": "debug", "ANI_CLI_HIST_DIR": Path(hist).as_posix()}
+            session = Session(self._tmp.name, [], query, **env)
+            try:
+                for kind, data in session:
+                    if kind == "output":
+                        last = data
+                    elif kind == "list":
+                        items = [self._item(line) for line in data]
+                        index = next(
+                            (n for n, i in enumerate(items, 1) if anilist and i["anilist"] == anilist or mal and i["mal"] == mal),
+                            None,
+                        )
+                        if not index:
+                            return items, None, []
+                    elif kind == "menu" and data[0].startswith("Select anime"):
+                        session.reply(data[1][index - 1])
+                    elif kind == "menu":
+                        return items, index, data[1]
+                    elif data:
+                        raise RuntimeError(last or "ani-cli stopped without a message")
+                # No episode menu: there was only one, and the throwaway history says which.
+                return items, index, [row["episode"] for row in read_history(Path(hist, "ani-hsts"))]
+            finally:
+                session.kill()
 
-    def _show(self, prompt, options=(), multi=False):
-        self.options = list(options)
-        self.prompt.set(prompt)
-        self.list.configure(selectmode="extended" if multi else "browse")
-        self.list.delete(0, "end")
-        self.list.insert("end", *(o.replace("change_quality", "change quality") for o in self.options))
-        if self.options:
-            self.list.selection_set(0)
-            self.list.activate(0)
-            self.list.focus()
+    @staticmethod
+    def _item(line):
+        ids, _, title = line.partition("\t")
+        anilist, _, mal = (ids + "::").split(":")[:3]
+        return {"anilist": int(anilist or 0), "mal": int(mal or 0), "title": title}
+
+    # Playing and downloading
+
+    def play(self, show, first, last, download):
+        settings = self.settings()
+        args = ["-S", str(show["index"]), "-e", first if first == last else f"{first}-{last}", "-q", settings["quality"]]
+        if find_player() == "vlc.exe" and "ANI_CLI_PLAYER" not in os.environ:
+            args.insert(0, "-v")  # on Windows ani-cli only looks for mpv; first, so that -d still wins
+        args += ["--dub"] * settings["dub"] + ["-d"] * download
+        saved = None
+        if download:
+            name = re.sub(r'[<>:"/\\|?*]', "_", f"{show['name']} Episode {last}")  # as ani-cli names it
+            saved = Path(settings["folder"], f"{name}.mp4")
+        else:
+            for job in [j for j in self._jobs.values() if j["kind"] == "play"]:
+                self.stop(job["id"])
+        episodes = f"Episode {first}" if first == last else f"Episodes {first}–{last}"
+        self._start("download" if download else "play", show["name"], episodes, saved, args, show["query"])
+
+    def update(self):
+        self._start("update", "ani-cli", "Checking for a new version…", None, ["-U"])
+
+    def _start(self, kind, title, text, saved, args, query=""):
+        env = {"ANI_CLI_DOWNLOAD_DIR": Path(self.settings()["folder"]).as_posix()}
+        session = Session(self._tmp.name, args, query, **env)
+        job = {"id": next(self._ids), "kind": kind, "title": title, "about": text, "text": "Starting…", "menu": [], "state": "busy"}
+        self._jobs[job["id"]] = job | {"_session": session}
+        threading.Thread(target=self._follow, args=(self._jobs[job["id"]], session, saved), daemon=True).start()
+
+    def _follow(self, job, session, saved):
+        for kind, data in session:
+            if kind == "output":
+                job["text"] = data
+            elif kind == "menu":
+                prompt, options = data
+                if m := re.match(r"Playing episode (\S+) of", prompt):
+                    job["about"] = f"Episode {m[1]}"
+                job |= {"menu": options, "text": prompt.rstrip(": ."), "state": "menu"}
+            elif kind == "exit":
+                # ani-cli exits 0 even when a download failed, so look for the file.
+                failed = data or (saved and not saved.exists())
+                job |= {"menu": [], "state": "failed" if failed else "done"}
+
+    def jobs(self):
+        self._window.confirm_close = any(j["kind"] == "download" and j["state"] == "busy" for j in self._jobs.values())
+        return [{k: v for k, v in job.items() if k[0] != "_"} for job in list(self._jobs.values())]
+
+    def reply(self, job_id, choice):
+        job = self._jobs[job_id]
+        if choice in job["menu"]:
+            job |= {"menu": [], "text": "Close the player to go on", "state": "busy"}
+            job["_session"].reply(choice)
+
+    def stop(self, job_id):
+        if job := self._jobs.pop(job_id, None):
+            job["_session"].kill()
+
+    def _quit(self):
+        for job in self._jobs.values():
+            if job["state"] == "menu":
+                job["_session"].close()
+            else:
+                job["_session"].kill()
+        self._tmp.cleanup()
+
+    # Settings
+
+    def settings(self):
+        try:
+            return DEFAULTS | json.loads((DATA / "settings.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return dict(DEFAULTS)
+
+    def save(self, changes):
+        settings = self.settings() | {k: v for k, v in changes.items() if k in DEFAULTS}
+        (DATA / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        return settings
 
     def pick_folder(self):
-        folder = filedialog.askdirectory(initialdir=self.folder.get())
-        if folder:
-            self.folder.set(folder)
-
-    def search(self):
-        if self.query.get().strip("- "):
-            self.start([], self.query.get())
-
-    def start(self, args, query=""):
-        if self.busy:
-            return
-        if self.session:
-            self.session.close()
-        if args != ["-U"]:
-            args = [*args, "-q", self.quality.get()]
-            args += ["--dub"] * self.dub.get() + ["-d"] * self.download.get()
-        self.last_output = ""
-        self._show("")
-        self._set_busy(True)
-        self.status.set("Working…")
-        self.session = Session(self.bash, self.tmp.name, self.events, args, query, self.folder.get())
-
-    def choose(self):
-        picked = [self.options[i] for i in self.list.curselection()]
-        if picked and not self.busy:
-            self._set_busy(True)
-            self.status.set("Working… (if an episode is open, close its player to go on)")
-            self.session.reply(picked)
-
-    def stop(self):
-        self.session.kill()
-        self.session = None
-        self._show("Search for an anime to begin")
-        self._set_busy(False)
-        self.status.set("Stopped")
-
-    def poll(self):
-        while not self.events.empty():
-            session, kind, data = self.events.get()
-            if session is self.session:
-                self.handle(kind, data)
-        self.root.after(100, self.poll)
-
-    def handle(self, kind, data):
-        if kind == "output":
-            self.last_output = data
-            self.status.set(data)
-        elif kind == "menu":
-            prompt, multi, options = data
-            hint = " (Shift-click for a range)" if multi else ""
-            self._show(prompt.rstrip(": .") + hint, options, multi)
-            self._set_busy(False)
-            self.status.set("Ready")
-        else:
-            self.session = None
-            self._show("Search for an anime to begin")
-            self._set_busy(False)
-            # ani-cli exits 0 even when a download failed, so always show its last words.
-            self.status.set(f"{'Failed' if data else 'Finished'}: {self.last_output or 'no output'}")
-
-    def quit(self):
-        if self.busy:
-            if not messagebox.askokcancel("ani-cli", "ani-cli is still working. Stop it and quit?"):
-                return
-            if self.session:  # it may have finished while the question was open
-                self.session.kill()
-        elif self.session:
-            self.session.close()
-        self.root.destroy()
-        self.tmp.cleanup()
+        folder = self._window.create_file_dialog(webview.FileDialog.FOLDER, directory=self.settings()["folder"])
+        return self.save({"folder": folder[0]} if folder else {})
 
 
-def main():
-    if WINDOWS:
-        import ctypes
-
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # otherwise the window is blurry when scaled
-    root = tk.Tk()
-    bash = find_bash()
-    if not bash:
-        root.withdraw()
-        messagebox.showerror("ani-cli", "ani-cli needs Git for Windows.\n\nInstall it from https://git-scm.com and start again.")
-        return
-    App(root, bash)
-    root.mainloop()
+def create_window(api):
+    api._window = webview.create_window(
+        "ani-cli",
+        str(HERE / "ui/index.html"),
+        js_api=api,
+        width=1240,
+        height=800,
+        min_size=(860, 560),
+        background_color="#0d0819",
+        text_select=False,
+        localization={"global.quitConfirmation": "A download is still running. Stop it and quit?"},
+    )
+    api._window.events.closed += api._quit
+    return api._window
 
 
 if __name__ == "__main__":
-    main()
+    create_window(Api())
+    webview.start()
