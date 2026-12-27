@@ -34,6 +34,7 @@ On macOS, allow the first start under System Settings > Privacy & Security.
 
 - Click a show, then an episode. The arrow beside an episode downloads it; **Several…** takes a range.
 - Quality, dub, download folder and updates for Soia and ani-cli are behind the button at the top right.
+- If Soia stays on "Loading", press **Replay**: its sound sometimes fails to start.
 - When videos stop loading, update ani-cli first: the site changes often and ani-cli follows it.
 
 ## Develop
