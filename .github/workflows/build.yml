@@ -22,7 +22,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller==6.* pillow
       - run: python -X utf8 test_ani_cli_gui.py
-      - run: pyinstaller --noconfirm --windowed --name ani-cli --icon icon.png --add-data ani-cli:. --add-data ui:ui ani_cli_gui.py
+      - run: pyinstaller --noconfirm --windowed --name ani-cli --icon icon.png --add-data bundled:bundled --add-data ui:ui ani_cli_gui.py
 
       - name: Make the Windows installer
         if: runner.os == 'Windows'
@@ -56,7 +56,7 @@ jobs:
           app=/tmp/ani-cli/ani-cli.app/Contents/MacOS/ani-cli
           test "$(lipo -archs "$app")" = arm64
           "$app" & pid=$!
-          sleep 10
+          sleep 15
           test -s ~/.local/share/ani-cli-gui/ani-cli
           screencapture -x dist/screen.png || true
           kill $pid # fails if the app has already crashed

@@ -219,7 +219,7 @@ class Api:
         # A private copy, because "ani-cli -U" patches the script in place.
         if not (DATA / "ani-cli").exists():
             DATA.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(HERE / "ani-cli", DATA / "ani-cli")
+            shutil.copyfile(HERE / "bundled/ani-cli", DATA / "ani-cli")
 
     # Browsing
 
