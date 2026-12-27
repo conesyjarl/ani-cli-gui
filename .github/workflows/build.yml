@@ -8,7 +8,7 @@ jobs:
         include:
           - os: windows-latest
             name: ani-cli-gui-windows
-          - os: macos-14 # Apple Silicon
+          - os: macos-latest # Apple Silicon
             name: ani-cli-gui-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
@@ -19,6 +19,15 @@ jobs:
       - run: python test_ani_cli_gui.py
       - run: pip install pyinstaller==6.*
       - run: pyinstaller --noconfirm --windowed --name ani-cli-gui --add-data ani-cli:. ani_cli_gui.py
+      - name: Check that the Mac app is arm64 and starts
+        if: runner.os == 'macOS'
+        run: |
+          app=dist/ani-cli-gui.app/Contents/MacOS/ani-cli-gui
+          test "$(lipo -archs "$app")" = arm64
+          "$app" & pid=$!
+          sleep 8
+          test -s ~/.local/share/ani-cli-gui/ani-cli
+          kill $pid # fails if the app has already crashed
       # The upload action drops the symlinks and permissions a .app needs, so pack it first.
       - if: runner.os == 'macOS'
         run: |
