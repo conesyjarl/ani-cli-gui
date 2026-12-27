@@ -1,0 +1,31 @@
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            name: ani-cli-gui-windows
+          - os: macos-14 # Apple Silicon
+            name: ani-cli-gui-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python test_ani_cli_gui.py
+      - run: pip install pyinstaller==6.*
+      - run: pyinstaller --noconfirm --windowed --name ani-cli-gui --add-data ani-cli:. ani_cli_gui.py
+      # The upload action drops the symlinks and permissions a .app needs, so pack it first.
+      - if: runner.os == 'macOS'
+        run: |
+          ditto -c -k --keepParent dist/ani-cli-gui.app ani-cli-gui.zip
+          rm -rf dist/*
+          mv ani-cli-gui.zip dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
